@@ -76,7 +76,7 @@ Reading these numbers:
 
 Requirements:
 - Rust stable with the `wasm32-unknown-unknown` target
-- `wasm-bindgen-cli`, at the same version as the crate: `cargo install --locked wasm-bindgen-cli --version 0.2.129`
+- `wasm-bindgen-cli`, at the same version as the crate: `cargo install --locked wasm-bindgen-cli --version 0.2.130`
 - optionally `wasm-opt` (binaryen)
 
 ```sh
