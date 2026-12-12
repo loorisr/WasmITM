@@ -85,6 +85,13 @@ pub fn path_bbox(a: LatLon, b: LatLon) -> (f64, f64, f64, f64) {
 /// the containing tile, plus each neighbour when `p` is within about one pixel
 /// of an edge or a corner.
 pub fn add_point_tiles(keys: &mut Vec<TileKey>, p: LatLon) {
+    add_point_tiles_margin(keys, p, 0.0);
+}
+
+/// Like [`add_point_tiles`], for any point within `margin_m` metres of `p`:
+/// a neighbour is added when `p` is closer than one pixel plus `margin_m` to
+/// the shared edge or corner.
+fn add_point_tiles_margin(keys: &mut Vec<TileKey>, p: LatLon, margin_m: f64) {
     fn add(keys: &mut Vec<TileKey>, key: TileKey) {
         if !keys.contains(&key) {
             keys.push(key);
@@ -92,12 +99,15 @@ pub fn add_point_tiles(keys: &mut Vec<TileKey>, p: LatLon) {
     }
     add(keys, TileKey::containing(p.lat, p.lon));
     let (dlat, dlon) = glo90_pixel_deg(p.lat);
+    let m_lat = (margin_m / EARTH_R).to_degrees();
+    let m_lon = m_lat / p.lat.to_radians().cos().max(0.01);
+    let (tol_lat, tol_lon) = (1.01 * dlat + m_lat, 1.01 * dlon + m_lon);
     let fy = p.lat - p.lat.floor();
     let fx = p.lon - p.lon.floor();
-    let south = fy < 1.01 * dlat;
-    let north = 1.0 - fy < 1.01 * dlat;
-    let west = fx < 1.01 * dlon;
-    let east = 1.0 - fx < 1.01 * dlon;
+    let south = fy < tol_lat;
+    let north = 1.0 - fy < tol_lat;
+    let west = fx < tol_lon;
+    let east = 1.0 - fx < tol_lon;
     for dy in -1..=1 {
         for dx in -1..=1 {
             if dy == 0 && dx == 0 {
@@ -106,9 +116,21 @@ pub fn add_point_tiles(keys: &mut Vec<TileKey>, p: LatLon) {
             if (dy < 0 && !south) || (dy > 0 && !north) || (dx < 0 && !west) || (dx > 0 && !east) {
                 continue;
             }
-            let lat = p.lat + dy as f64 * 2.0 * dlat;
-            let lon = p.lon + dx as f64 * 2.0 * dlon;
-            add(keys, TileKey::containing(lat, lon));
+            // Centre of the neighbouring tile row/column: robust whatever the margin.
+            let lat = if dy == 0 {
+                p.lat
+            } else {
+                p.lat.floor() + 0.5 + dy as f64
+            };
+            let lon = if dx == 0 {
+                p.lon
+            } else {
+                p.lon.floor() + 0.5 + dx as f64
+            };
+            if !(-90.0..90.0).contains(&lat) {
+                continue;
+            }
+            add(keys, TileKey::containing(lat, normalize_lon(lon)));
         }
     }
 }
@@ -116,14 +138,17 @@ pub fn add_point_tiles(keys: &mut Vec<TileKey>, p: LatLon) {
 /// Tiles actually crossed by the great circle `a` → `b` (and their bilinear
 /// neighbours), instead of the whole rectangular bounding box.
 pub fn path_tiles(a: LatLon, b: LatLon) -> Vec<TileKey> {
+    const SAMPLE_M: f64 = 500.0;
     let d = distance(a, b);
     let brg = bearing(a, b);
-    // 500 m is much smaller than a GLO-90 tile, even at 85° latitude.
-    let n = ((d / 500.0).ceil() as usize).max(1);
+    let n = ((d / SAMPLE_M).ceil() as usize).max(1);
+    // Every profile sample lies within half a sampling step of one of these
+    // points: the margin catches a tile corner clipped between two samples.
+    let margin = 0.5 * d / n as f64;
     let mut keys = Vec::new();
     for i in 0..=n {
         let p = destination(a, brg, d * i as f64 / n as f64);
-        add_point_tiles(&mut keys, p);
+        add_point_tiles_margin(&mut keys, p, margin);
     }
     keys
 }
@@ -240,5 +265,58 @@ mod tests {
         assert!(b.0 <= 0.5 && b.2 >= 0.5);
         assert!(b.1 <= 179.5 && b.3 >= 180.5);
         assert!(b.3 - b.1 < 2.0, "{b:?}");
+    }
+
+    /// Every tile read by `path_profile` (bilinear neighbours included) is in
+    /// `path_tiles`, including paths that clip a tile corner between samples.
+    #[test]
+    fn path_tiles_cover_every_profile_sample() {
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut cases = Vec::new();
+        // Paths passing within a few hundred metres of a tile corner: they may
+        // clip the corner tile between two 500 m samples.
+        for _ in 0..400 {
+            let c = LatLon {
+                lat: 46.0,
+                lon: 6.0,
+            };
+            let brg = std::f64::consts::TAU * rnd();
+            let off = destination(c, brg + std::f64::consts::FRAC_PI_2, 400.0 * (rnd() - 0.5));
+            let a = destination(off, brg + std::f64::consts::PI, 5_000.0 + 20_000.0 * rnd());
+            let b = destination(off, brg, 5_000.0 + 20_000.0 * rnd());
+            cases.push((a, b));
+        }
+        for _ in 0..300 {
+            let a = LatLon {
+                lat: -60.0 + 140.0 * rnd(),
+                lon: -180.0 + 360.0 * rnd(),
+            };
+            let brg = std::f64::consts::TAU * rnd();
+            let d = 1_000.0 + 300_000.0 * rnd();
+            cases.push((a, destination(a, brg, d)));
+        }
+        for (a, b) in cases {
+            let keys = path_tiles(a, b);
+            let d = distance(a, b);
+            let n = ((d / 90.0).ceil() as usize).max(2);
+            let brg = bearing(a, b);
+            for i in 0..=n {
+                let p = destination(a, brg, d * i as f64 / n as f64);
+                let mut need = Vec::new();
+                add_point_tiles(&mut need, p);
+                for k in need {
+                    assert!(
+                        keys.contains(&k),
+                        "{a:?} -> {b:?}: {k:?} missing at sample {i}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1,7 +1,7 @@
 # Analyse de WasmITM : bugs et améliorations
 
 *Revue du dépôt au commit `c456ebf` (branche `main`), 12 décembre 2026.*
-*Corrections appliquées le même jour : voir §6.*
+*Corrections appliquées le même jour : voir §6. Vérification des corrections et régressions corrigées : voir §7.*
 
 ## Résumé
 
@@ -314,7 +314,7 @@ Conséquences :
 
 - `cargo fmt --all --check` ✅
 - `cargo clippy --all-targets --locked -- -D warnings` ✅
-- `cargo test --release --locked` ✅ (29 tests)
+- `cargo test --release --locked` ✅ (29 tests ; 30 après §7)
 - `./build.sh` ✅
 - `node --check` sur `web/*.js` et `scripts/*.mjs` ✅
 - Test navigateur Chromium : `p2p`, altitude, couverture, annulation puis relance, GeoTIFF, déchargement/rechargement de tuile ✅
@@ -325,3 +325,35 @@ Conséquences :
 - `web/tile-list.js` (bitmap généré)
 - `scripts/gen_tile_list.py` (générateur reproductible)
 - `docs/FAST_MODE.md`
+
+---
+
+## 7. Vérification des corrections (12 décembre 2026)
+
+Relecture du commit `880b39c` (§6). Les corrections de §1 à §3 sont en place et conformes à la description. Deux régressions introduites par ces corrections ont été trouvées et corrigées.
+
+### 7.1 Régressions corrigées
+
+| # | Gravité | Problème | Correction |
+|---|---|---|---|
+| R1 | **Haute** | **Une tuile terrestre pouvait être chargée comme mer (0 m), sans erreur.** `getTile` partageait la promesse en cours (`inflight`) entre une lecture `cacheOnly` (survol) et un chargement complet (liaison, couverture). Si le survol interrogeait le cache juste avant une liaison ou une couverture sur la même tuile absente du cache, le chargement complet recevait `undefined`. Le worker appelait alors `load_tile(lat, lon, undefined)`, c'est-à-dire « mer ». Le compteur de §1.2 ne voit rien, car la tuile est bien « chargée ». | `web/tiles.js` : un chargement complet ne réutilise jamais une lecture `cacheOnly` (clés `inflight` distinctes) ; une lecture `cacheOnly` peut, elle, attendre un téléchargement en cours. `web/backend.js` : `withTiles` refuse toute tuile `undefined` (404 en `cacheOnly`, 500 sinon) au lieu de la transmettre aux workers. |
+| R2 | Moyenne | **Liaison refusée à tort (500 « tile not loaded »).** `geo::path_tiles` échantillonne le trajet tous les 500 m et n'ajoute une tuile voisine qu'à moins d'un pixel d'un bord. Un trajet qui coupe le coin d'une tuile entre deux échantillons ne la demande pas, alors que `path_profile` (pas d'environ 90 m) y lit des altitudes. Grâce au §1.2 l'erreur est explicite, mais la liaison échoue. | `geo::add_point_tiles_margin` : la tolérance aux bords vaut un pixel plus un demi-pas d'échantillonnage (250 m). Nouveau test `path_tiles_cover_every_profile_sample` : 400 trajets qui passent près d'un coin de tuile et 300 trajets aléatoires ; chaque échantillon du profil, voisines bilinéaires comprises, doit être couvert. Ce test échoue sans la correction. Le nombre de tuiles ne change pas (1000 km en diagonale : 19 tuiles). |
+
+### 7.2 Points vérifiés sans problème
+
+- Épinglage (`pin`/`unpin`) : libéré dans un `finally` pour l'altitude, la liaison et la couverture, y compris sur des workers déjà terminés.
+- Arrêt des boucles de radiales (`failed`) et annulation : pas de bloc envoyé avec l'état d'une autre couverture.
+- `coverage_set_needed` : le masque est renvoyé à chaque couverture, y compris vide en mode `bilinear`, donc jamais périmé.
+- Export GeoTIFF direct : `ly.bounds`, `width` et `height` redonnent exactement `west`, `north`, `dlon` et `dlat` de la grille calculée.
+- Liste des tuiles GLO-90 (`web/tile-list.js`) : contrôles ponctuels corrects (terre en France, Caucase, Australie, Népal, Antarctique ; mer en plein Atlantique, au-delà de 89° N).
+- Emprise des tuiles de couverture (`circle_bbox`) : marge de 2 % + 0,01°, suffisante pour l'interpolation bilinéaire au bord.
+- Rendu canvas sous-échantillonné : les valeurs affichées au clic et l'export lisent la grille pleine résolution.
+
+### 7.3 Vérifications
+
+- `cargo fmt --all --check` ✅
+- `cargo clippy --all-targets --locked -- -D warnings` ✅
+- `cargo test --release --locked` ✅ (30 tests)
+- `./build.sh` ✅
+- `node --check` sur `web/*.js` et `scripts/*.mjs` ✅
+
