@@ -19,11 +19,11 @@ function loadTiles(dir, keysJson) {
 if (!isMainThread) {
   const { dir, body, keys, needed } = workerData;
   loadTiles(dir, keys);
-  const mask = new Uint8Array(needed);
+  wasm.coverage_set_needed(new Uint8Array(needed));
   parentPort.on('message', ({ j0, j1 }) => {
-    const values = wasm.coverage_radials(body, mask, j0, j1);
-    const [calls, errors] = wasm.last_counts();
-    parentPort.postMessage({ j0, values, calls, errors }, [values.buffer]);
+    const values = wasm.coverage_radials(body, j0, j1);
+    const [calls, errors, missing] = wasm.last_counts();
+    parentPort.postMessage({ j0, values, calls, errors, missing }, [values.buffer]);
   });
 } else {
   const [dir, kind, reqFile, out, nw = '1'] = process.argv.slice(2);
@@ -40,7 +40,7 @@ if (!isMainThread) {
     const needed = wasm.coverage_needed();
     const n = plan.radials, nk = plan.nk;
     const polar = new Float32Array(n * nk).fill(NaN);
-    let calls = 0, errors = 0;
+    let calls = 0, errors = 0, missing = 0;
     const W = +nw;
     const workers = Array.from({ length: W }, () => new Worker(fileURLToPath(import.meta.url), { workerData: { dir, body, keys, needed } }));
     const chunk = Math.max(4, Math.ceil(n / (W * 24)));
@@ -52,11 +52,11 @@ if (!isMainThread) {
         const j0 = next; next = Math.min(n, next + chunk);
         w.postMessage({ j0, j1: next });
       };
-      w.on('message', r => { polar.set(r.values, r.j0 * nk); calls += r.calls; errors += r.errors; go(); });
+      w.on('message', r => { polar.set(r.values, r.j0 * nk); calls += r.calls; errors += r.errors; missing += r.missing; go(); });
       go();
     })));
     const tEnd = performance.now();
-    const data = wasm.coverage_finish(body, polar, calls, errors, tEnd - t0);
+    const data = wasm.coverage_finish(body, polar, calls, errors, missing, tEnd - t0);
     const meta = JSON.parse(wasm.coverage_meta());
     writeFileSync(out, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
     writeFileSync(out + '.json', JSON.stringify(meta));

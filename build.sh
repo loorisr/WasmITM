@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Compile itm-wasm et génère le module JavaScript dans web/pkg (servi tel quel par GitHub Pages).
-# Prérequis : cible wasm32-unknown-unknown, wasm-bindgen-cli à la version du crate
-# (cargo install --locked wasm-bindgen-cli --version 0.2.130). wasm-opt (binaryen) est facultatif.
+# Build itm-wasm and generate the JavaScript module in web/pkg (served as-is by GitHub Pages).
+# Requirements: wasm32-unknown-unknown target, wasm-bindgen-cli at the crate version
+# (cargo install --locked wasm-bindgen-cli --version 0.2.130). wasm-opt (binaryen) is optional.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-cargo build --release --target wasm32-unknown-unknown -p itm-wasm
+cargo build --release --locked --target wasm32-unknown-unknown -p itm-wasm
 rm -rf web/pkg
 wasm-bindgen --target web --no-typescript --out-dir web/pkg \
   "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/itm_wasm.wasm"

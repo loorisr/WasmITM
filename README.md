@@ -30,7 +30,7 @@ pkg/                    wasm module built by build.sh (crates/itm-wasm)
   - The AWS bucket `copernicus-dem-90m` used by RustITM does not allow CORS, so a browser cannot read it.
   - Tiles therefore come from the **OpenTopography** GLO-90 mirror (`opentopography.s3.sdsc.edu/raster/COP90/COP90_hh/`), which does.
   - They are kept in the browser cache (Cache API). Each tile is about 6 MB, and a 100 km radius coverage uses 8 of them.
-  - A tile missing from the Copernicus set (open sea) counts as 0 m.
+  - The official Copernicus tile list is embedded in `web/tile-list.js` (about 8 KB). A tile absent from it (open sea) counts as 0 m, with no network request. A listed tile that the mirror answers with 403/404 is an error, never a silent 0 m.
   - The *Radio* tab can import tiles already on disk (AWS or OpenTopography names) and clear the cache.
 - **Parallelism**
   - A coverage is computed in three phases:
@@ -43,6 +43,9 @@ pkg/                    wasm module built by build.sh (crates/itm-wasm)
   - Requests are validated as in the server, and the JSON responses are the same.
   - Coverage `format` is `f32` or `geotiff`; `png` and `json` are not available.
   - The result does not depend on the number of workers: it is bit-identical.
+- **Coverage grid limitations**
+  - The longitude step is the GLO-90 step at the transmitter latitude (the latitude step is always 3″). A coverage that crosses 50°, 60°, 70°, 80° or 85° keeps that step on both sides, so it is not strictly on the native GLO-90 grid beyond the boundary.
+  - The number of radials is capped at `max_radials` (7200). Above about 105 km at mid-latitudes, the angular spacing at the rim exceeds one pixel, so `nearest` mode can show sectors at the edge.
 
 ## Comparison with the native server
 

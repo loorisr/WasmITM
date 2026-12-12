@@ -15,6 +15,7 @@ pub mod raster_out;
 
 use std::cell::RefCell;
 
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use wasm_bindgen::prelude::*;
@@ -61,9 +62,12 @@ struct CoverageState {
 struct State {
     tiles: TileSet,
     cov: Option<CoverageState>,
-    /// (appels ITM, erreurs ITM) du dernier `coverage_radials`
-    counts: (u64, u64),
-    /// Métadonnées du dernier `coverage_finish`
+    /// Polar-point mask of the current coverage, set once per worker (avoids
+    /// copying several MB into the wasm memory for every radial block).
+    needed: Vec<u8>,
+    /// (ITM calls, ITM errors, samples on unloaded tiles) of the last `coverage_radials`
+    counts: (u64, u64, u64),
+    /// Metadata of the last `coverage_finish`
     meta: String,
 }
 
@@ -211,7 +215,7 @@ fn elevation_bbox(b: &ElevationBody) -> Result<(f64, f64, f64, f64), AppError> {
     Ok((s, w, n, e))
 }
 
-/// Tuiles nécessaires à `POST /v1/elevation` (`{"points": [{lat, lon}, …]}`).
+/// Tiles needed by `POST /v1/elevation` (`{"points": [{lat, lon}, …]}`).
 #[wasm_bindgen]
 pub fn elevation_tiles(body: &str) -> JsResult<String> {
     let run = || -> Result<String, AppError> {
@@ -221,7 +225,26 @@ pub fn elevation_tiles(body: &str) -> JsResult<String> {
         } else {
             LIMITS.max_tiles
         };
-        Ok(keys_json(&keys_checked(elevation_bbox(&b)?, max)?))
+        elevation_bbox(&b)?;
+        // Only the tiles containing the points (plus their bilinear neighbours),
+        // not the rectangular bounding box of scattered points.
+        let mut keys = Vec::new();
+        for p in &b.points {
+            geo::add_point_tiles(
+                &mut keys,
+                LatLon {
+                    lat: p.lat,
+                    lon: p.lon,
+                },
+            );
+        }
+        if keys.len() > max {
+            return Err(AppError::bad_request(format!(
+                "area too large: {} tiles needed (max {max})",
+                keys.len()
+            )));
+        }
+        Ok(keys_json(&keys))
     };
     run().map_err(js_err)
 }
@@ -232,12 +255,22 @@ pub fn elevation(body: &str) -> JsResult<String> {
     let run = || -> Result<String, AppError> {
         let b: ElevationBody = serde_json::from_str(body)?;
         elevation_bbox(&b)?;
-        let out: Vec<serde_json::Value> = ST.with_borrow(|s| {
-            b.points
+        let (out, missing) = ST.with_borrow(|s| {
+            let out: Vec<serde_json::Value> = b
+                .points
                 .iter()
                 .map(|p| json!({"lat": p.lat, "lon": p.lon, "elevation_m": s.tiles.elevation(p.lat, p.lon)}))
-                .collect()
+                .collect();
+            (out, s.tiles.take_missing())
         });
+        if let (n, Some(key)) = missing {
+            if n > 0 {
+                return Err(AppError::internal(format!(
+                    "tile not loaded: {} ({n} samples)",
+                    key.name_ot()
+                )));
+            }
+        }
         Ok(json!({ "results": out }).to_string())
     };
     run().map_err(js_err)
@@ -343,15 +376,20 @@ fn p2p_check(body: &str) -> Result<P2pChecked, AppError> {
     })
 }
 
-/// Tuiles nécessaires à `POST /v1/p2p`.
+/// Tiles needed by `POST /v1/p2p`.
 #[wasm_bindgen]
 pub fn p2p_tiles(body: &str) -> JsResult<String> {
     let run = || -> Result<String, AppError> {
         let c = p2p_check(body)?;
-        Ok(keys_json(&keys_checked(
-            geo::path_bbox(c.a, c.b),
-            LIMITS.max_tiles,
-        )?))
+        let keys = geo::path_tiles(c.a, c.b);
+        if keys.len() > LIMITS.max_tiles {
+            return Err(AppError::bad_request(format!(
+                "path too long: {} tiles needed (max {})",
+                keys.len(),
+                LIMITS.max_tiles
+            )));
+        }
+        Ok(keys_json(&keys))
     };
     run().map_err(js_err)
 }
@@ -367,7 +405,18 @@ pub fn p2p(body: &str) -> JsResult<String> {
             params,
             step,
         } = p2p_check(body)?;
-        let (elev, real_step, dist) = ST.with_borrow(|s| geo::path_profile(&s.tiles, a, b, step));
+        let (elev, real_step, dist, missing) = ST.with_borrow(|s| {
+            let (elev, real_step, dist) = geo::path_profile(&s.tiles, a, b, step);
+            (elev, real_step, dist, s.tiles.take_missing())
+        });
+        if let (n, Some(key)) = missing {
+            if n > 0 {
+                return Err(AppError::internal(format!(
+                    "tile not loaded: {} ({n} samples)",
+                    key.name_ot()
+                )));
+            }
+        }
         let r = itm::p2p(&params, &elev, real_step)?;
         let iv = r.intermediate;
         let rx_power = req
@@ -402,6 +451,7 @@ pub fn p2p(body: &str) -> JsResult<String> {
                 "effective_height_m": iv.h_e_m,
                 "horizon_angle_rad": iv.theta_hzn,
                 "surface_refractivity": iv.n_s,
+                "gamma_e": iv.gamma_e,
             }),
             profile: req.include_profile.then_some(ProfileOut {
                 step_m: real_step,
@@ -455,14 +505,33 @@ struct CoverageRequest {
     output: Quantity,
 }
 
-/// Option `fast` : booléen ou pas N.
-#[derive(Deserialize, Default, Clone, Copy)]
-#[serde(untagged)]
+/// Option `fast` : booléen ou pas N (0 = exact).
+#[derive(Default, Clone, Copy)]
 enum FastOpt {
     #[default]
     Off,
     Flag(bool),
     Stride(u32),
+}
+
+impl<'de> Deserialize<'de> for FastOpt {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        match v {
+            serde_json::Value::Null => Ok(FastOpt::Off),
+            serde_json::Value::Bool(false) => Ok(FastOpt::Off),
+            serde_json::Value::Bool(true) => Ok(FastOpt::Flag(true)),
+            serde_json::Value::Number(n) => match n.as_u64() {
+                Some(i) if i <= 100_000 => Ok(FastOpt::Stride(i as u32)),
+                _ => Err(D::Error::custom(
+                    "fast must be false, true or an integer between 0 and 100000",
+                )),
+            },
+            _ => Err(D::Error::custom(
+                "fast must be false, true or an integer between 0 and 100000",
+            )),
+        }
+    }
 }
 
 impl FastOpt {
@@ -575,31 +644,41 @@ pub fn coverage_needed() -> Vec<u8> {
     })
 }
 
-/// Phase 2 (tous les workers) : radiales `j0..j1`, `(j1 - j0) · nk` valeurs à plat.
-/// `needed` : masque de [`coverage_needed`] (vide en mode `bilinear`).
-/// Les compteurs (appels, erreurs) sont lus ensuite avec [`last_counts`].
+/// Stores the polar-point mask once for the following [`coverage_radials`] calls.
 #[wasm_bindgen]
-pub fn coverage_radials(body: &str, needed: &[u8], j0: usize, j1: usize) -> JsResult<Vec<f32>> {
+pub fn coverage_set_needed(needed: &[u8]) {
+    ST.with_borrow_mut(|s| s.needed = needed.to_vec());
+}
+
+/// Phase 2 (tous les workers) : radiales `j0..j1`, `(j1 - j0) · nk` valeurs à plat.
+/// The mask is the one stored by [`coverage_set_needed`] (empty in `bilinear` mode).
+/// The counters (calls, errors, missing samples) are read with [`last_counts`].
+#[wasm_bindgen]
+pub fn coverage_radials(body: &str, j0: usize, j1: usize) -> JsResult<Vec<f32>> {
     let run = || -> Result<Vec<f32>, AppError> {
         let (_, spec) = coverage_check(body)?;
         let geom =
             coverage::grid_geometry(spec.tx, spec.radius_m, spec.downsample, spec.max_radials);
         let n_steps = ((spec.radius_m / geom.step_m).ceil() as usize).max(2);
-        if !needed.is_empty() && needed.len() != geom.n_radials * (n_steps + 1) {
+        let mask_len = ST.with_borrow(|s| s.needed.len());
+        if mask_len != 0 && mask_len != geom.n_radials * (n_steps + 1) {
             return Err(AppError::internal("inconsistent polar point mask"));
         }
-        let (out, calls, errors) =
-            ST.with_borrow(|s| coverage::radials(&s.tiles, &spec, &geom, n_steps, needed, j0, j1));
-        ST.with_borrow_mut(|s| s.counts = (calls, errors));
+        let ((out, calls, errors), (missing, _)) = ST.with_borrow(|s| {
+            let r = coverage::radials(&s.tiles, &spec, &geom, n_steps, &s.needed, j0, j1);
+            (r, s.tiles.take_missing())
+        });
+        ST.with_borrow_mut(|s| s.counts = (calls, errors, missing));
         Ok(out)
     };
     run().map_err(js_err)
 }
 
-/// `[appels ITM, erreurs ITM]` du dernier [`coverage_radials`] de ce worker.
+/// `[ITM calls, ITM errors, samples on unloaded tiles]` of the last
+/// [`coverage_radials`] of this worker.
 #[wasm_bindgen]
 pub fn last_counts() -> Vec<f64> {
-    ST.with_borrow(|s| vec![s.counts.0 as f64, s.counts.1 as f64])
+    ST.with_borrow(|s| vec![s.counts.0 as f64, s.counts.1 as f64, s.counts.2 as f64])
 }
 
 /// Phase 3 (le worker du plan) : report sur la grille et conversion de grandeur.
@@ -611,6 +690,7 @@ pub fn coverage_finish(
     polar: &[f32],
     itm_calls: f64,
     itm_errors: f64,
+    missing_samples: f64,
     elapsed_ms: f64,
 ) -> JsResult<Vec<f32>> {
     let run = || -> Result<Vec<f32>, AppError> {
@@ -623,8 +703,20 @@ pub fn coverage_finish(
         if polar.len() != p.geom.n_radials * p.nk {
             return Err(AppError::internal("inconsistent polar array size"));
         }
+        if missing_samples > 0.0 {
+            return Err(AppError::internal(format!(
+                "{} DEM sample(s) fell on unloaded tiles; the coverage would be wrong",
+                missing_samples
+            )));
+        }
         let mut grid = coverage::assemble(&cov.spec, p, polar);
-        let mut stats = coverage::stats(&cov.spec, p, itm_calls as u64, itm_errors as u64);
+        let mut stats = coverage::stats(
+            &cov.spec,
+            p,
+            itm_calls as u64,
+            itm_errors as u64,
+            missing_samples as u64,
+        );
         stats.elapsed_ms = elapsed_ms.max(0.0) as u128;
 
         let req = &cov.req;
@@ -693,4 +785,30 @@ pub fn grid_geotiff(
         data,
     };
     raster_out::grid_geotiff(&g).map_err(|e| js_err(AppError::internal(format!("GeoTIFF: {e}"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const P2P: &str = r#"{"tx":{"lat":45,"lon":5,"height_m":30},"radius_km":1,"frequency_mhz":145"#;
+
+    #[test]
+    fn fast_option_error_is_clear() {
+        let err = coverage_check(&format!(r#"{P2P},"fast":-1}}"#))
+            .err()
+            .expect("negative fast must be rejected");
+        assert!(err.message.contains("fast must be"), "{}", err.message);
+    }
+
+    #[test]
+    fn fast_option_accepts_bool_and_integer() {
+        for (value, stride) in [("true", 50), ("false", 0), ("0", 0), ("12", 12)] {
+            let (_, spec) =
+                coverage_check(&format!(r#"{P2P},"fast":{value}}}"#)).expect("valid fast value");
+            assert_eq!(spec.fast, stride);
+        }
+        let (_, spec) = coverage_check(&format!("{P2P}}}")).expect("missing fast is exact");
+        assert_eq!(spec.fast, 0);
+    }
 }

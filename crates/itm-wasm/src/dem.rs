@@ -6,6 +6,7 @@
 //! Les altitudes sont des hauteurs orthométriques (géoïde EGM2008) du modèle de *surface*
 //! (bâtiments et végétation inclus).
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Cursor;
 
@@ -164,7 +165,11 @@ pub fn keys_for_bbox(south: f64, west: f64, north: f64, east: f64) -> Vec<TileKe
     let lat_a = south.floor() as i32;
     let lat_b = north.floor() as i32;
     let lon_a = west.floor() as i32;
-    let lon_b = east.floor() as i32;
+    let mut lon_b = east.floor() as i32;
+    // A bbox may cross the antimeridian without being unwrapped (west > east).
+    if lon_b < lon_a {
+        lon_b += 360;
+    }
     for lat in lat_a.max(-90)..=lat_b.min(89) {
         for lon in lon_a..=lon_b {
             let k = TileKey::containing(lat as f64 + 0.5, lon as f64 + 0.5);
@@ -180,6 +185,10 @@ pub fn keys_for_bbox(south: f64, west: f64, north: f64, east: f64) -> Vec<TileKe
 #[derive(Default)]
 pub struct TileSet {
     tiles: HashMap<TileKey, Option<Tile>>,
+    /// Samples that landed on a tile that was never loaded (a bug or a race,
+    /// unlike sea tiles, which are explicitly stored as `None`).
+    missing_samples: Cell<u64>,
+    first_missing: RefCell<Option<TileKey>>,
 }
 
 impl TileSet {
@@ -207,19 +216,42 @@ impl TileSet {
         self.tiles.is_empty()
     }
 
+    #[inline]
+    fn note_missing(&self, key: TileKey) -> f64 {
+        self.missing_samples.set(self.missing_samples.get() + 1);
+        let mut first = self.first_missing.borrow_mut();
+        if first.is_none() {
+            *first = Some(key);
+        }
+        f64::NAN
+    }
+
+    /// Number of samples that hit an unloaded tile since the last call, and the
+    /// first such tile. Sea tiles are not counted.
+    pub fn take_missing(&self) -> (u64, Option<TileKey>) {
+        let n = self.missing_samples.replace(0);
+        let key = self.first_missing.borrow_mut().take();
+        (n, key)
+    }
+
     fn nearest_global(&self, lat: f64, lon: f64) -> f64 {
-        match self.tiles.get(&TileKey::containing(lat, lon)) {
+        let key = TileKey::containing(lat, lon);
+        match self.tiles.get(&key) {
             Some(Some(t)) => clean(t.nearest(lat, lon)),
-            _ => 0.0,
+            Some(None) => 0.0,
+            None => self.note_missing(key),
         }
     }
 
-    /// Altitude (m) par interpolation bilinéaire ; 0 m pour la mer ou hors emprise chargée.
+    /// Altitude (m) by bilinear interpolation; 0 m for the sea, NaN when the
+    /// containing tile is not loaded (see [`TileSet::take_missing`]).
     pub fn elevation(&self, lat: f64, lon: f64) -> f64 {
         let lon = normalize_lon(lon);
-        let t = match self.tiles.get(&TileKey::containing(lat, lon)) {
+        let key = TileKey::containing(lat, lon);
+        let t = match self.tiles.get(&key) {
             Some(Some(t)) => t,
-            _ => return 0.0,
+            Some(None) => return 0.0,
+            None => return self.note_missing(key),
         };
         let fc = (lon - t.lon0) / t.dlon;
         let fr = (t.lat0 - lat) / t.dlat;
@@ -290,5 +322,82 @@ mod tests {
     fn bbox_keys() {
         let k = keys_for_bbox(45.2, 5.8, 46.1, 6.3);
         assert_eq!(k.len(), 4);
+    }
+
+    #[test]
+    fn bbox_across_antimeridian() {
+        let k = keys_for_bbox(-0.5, 179.5, 0.5, 180.5);
+        assert!(k.contains(&TileKey { lat: 0, lon: 179 }));
+        assert!(k.contains(&TileKey { lat: 0, lon: -180 }));
+        // Unwrapped form (west > east) is accepted too.
+        let k2 = keys_for_bbox(-0.5, 179.5, 0.5, -179.5);
+        assert!(k2.contains(&TileKey { lat: 0, lon: 179 }));
+        assert!(k2.contains(&TileKey { lat: 0, lon: -180 }));
+    }
+
+    fn flat_tile(value: f32, lon0: f64, lat0: f64, dlon: f64, dlat: f64) -> Tile {
+        Tile {
+            width: 4,
+            height: 4,
+            lon0,
+            lat0,
+            dlon,
+            dlat,
+            data: vec![value; 16],
+        }
+    }
+
+    #[test]
+    fn missing_tile_is_nan_and_counted() {
+        let ts = TileSet::default();
+        assert!(ts.elevation(45.5, 5.5).is_nan());
+        let (n, key) = ts.take_missing();
+        assert_eq!(n, 1);
+        assert_eq!(key, Some(TileKey { lat: 45, lon: 5 }));
+        // The counter is reset by take_missing.
+        assert_eq!(ts.take_missing().0, 0);
+    }
+
+    #[test]
+    fn sea_tile_is_zero_and_not_missing() {
+        let mut ts = TileSet::default();
+        ts.insert(TileKey { lat: 45, lon: 5 }, None);
+        assert_eq!(ts.elevation(45.5, 5.5), 0.0);
+        assert_eq!(ts.take_missing().0, 0);
+    }
+
+    #[test]
+    fn elevation_reads_neighbour_tiles_at_edges() {
+        // 1° x 1° tiles with 4 x 4 pixels of 0.25° (PixelIsArea centres).
+        let mut ts = TileSet::default();
+        ts.insert(
+            TileKey { lat: 45, lon: 5 },
+            Some(Tile {
+                width: 4,
+                height: 4,
+                lon0: 5.125,
+                lat0: 45.875,
+                dlon: 0.25,
+                dlat: 0.25,
+                data: (1..=16).map(|v| v as f32).collect(),
+            }),
+        );
+        // Sea neighbours: bilinear at (45.0, 5.0) looks across both edges.
+        ts.insert(
+            TileKey { lat: 44, lon: 5 },
+            Some(flat_tile(0.0, 5.125, 44.875, 0.25, 0.25)),
+        );
+        ts.insert(
+            TileKey { lat: 45, lon: 4 },
+            Some(flat_tile(200.0, 4.125, 45.875, 0.25, 0.25)),
+        );
+        ts.insert(
+            TileKey { lat: 44, lon: 4 },
+            Some(flat_tile(300.0, 4.125, 44.875, 0.25, 0.25)),
+        );
+        // v00 = 200, v01 = z[12] = 13, v10 = 300, v11 = 0; wx = wy = 0.5.
+        let expected = ((200.0 + 13.0) / 2.0 + (300.0 + 0.0) / 2.0) / 2.0;
+        assert!((ts.elevation(45.0, 5.0) - expected).abs() < 1e-9);
+        assert_eq!(ts.take_missing().0, 0);
     }
 }

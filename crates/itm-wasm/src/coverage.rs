@@ -127,17 +127,24 @@ pub struct GridGeom {
 
 pub fn grid_geometry(tx: LatLon, radius_m: f64, downsample: u32, max_radials: usize) -> GridGeom {
     let ds = downsample.max(1) as f64;
+    // The GLO-90 longitude step changes at 50°, 60°, 70°, 80° and 85°. The grid
+    // uses the step at the transmitter latitude for the whole extent: a coverage
+    // that spans one of these boundaries is not strictly "native GLO-90" on the
+    // other side. The latitude step is always 3".
     let (dlat0, dlon0) = glo90_pixel_deg(tx.lat);
     let (dlat, dlon) = (dlat0 * ds, dlon0 * ds);
     let m_per_deg = EARTH_R * std::f64::consts::PI / 180.0;
     let coslat = tx.lat.to_radians().cos().max(0.01);
     let step_m = dlat * m_per_deg;
     let dx_m = dlon * m_per_deg * coslat;
-    // Centres de pixels GLO-90 : multiples entiers du pas, en lat comme en lon.
+    // GLO-90 pixel centres: integer multiples of the step, in lat and lon.
     let lat_c = (tx.lat / dlat).round() * dlat;
     let lon_c = (tx.lon / dlon).round() * dlon;
     let n_lat = (radius_m / step_m).ceil() as usize;
     let n_lon = (radius_m / dx_m).ceil() as usize;
+    // The number of radials is capped, like Signal-Server. Above about 105 km at
+    // mid-latitudes the angular spacing at the rim exceeds one pixel, so
+    // `nearest` may show sectors at the edge (the UI estimate accounts for it).
     let n_radials =
         ((TAU * radius_m / step_m.min(dx_m)).ceil() as usize).clamp(8, max_radials.max(8));
     GridGeom {
@@ -194,6 +201,8 @@ pub struct CoverageStats {
     pub fast: u32,
     pub itm_calls: u64,
     pub itm_errors: u64,
+    /// Profile samples that landed on an unloaded tile (should always be 0).
+    pub missing_tile_samples: u64,
     pub width: usize,
     pub height: usize,
     /// Rempli côté JavaScript (pas d'horloge en wasm32-unknown-unknown)
@@ -402,7 +411,13 @@ pub fn assemble(spec: &CoverageSpec, plan: &Plan, polar: &[f32]) -> Grid {
     }
 }
 
-pub fn stats(spec: &CoverageSpec, plan: &Plan, itm_calls: u64, itm_errors: u64) -> CoverageStats {
+pub fn stats(
+    spec: &CoverageSpec,
+    plan: &Plan,
+    itm_calls: u64,
+    itm_errors: u64,
+    missing_tile_samples: u64,
+) -> CoverageStats {
     let g = &plan.geom;
     CoverageStats {
         radials: g.n_radials,
@@ -413,6 +428,7 @@ pub fn stats(spec: &CoverageSpec, plan: &Plan, itm_calls: u64, itm_errors: u64) 
         fast: spec.fast,
         itm_calls,
         itm_errors,
+        missing_tile_samples,
         width: g.width,
         height: g.height,
         elapsed_ms: 0,
@@ -432,7 +448,7 @@ pub fn compute(tiles: &TileSet, spec: &CoverageSpec) -> (Grid, CoverageStats) {
         p.geom.n_radials,
     );
     let grid = assemble(spec, &p, &polar);
-    (grid, stats(spec, &p, calls, errors))
+    (grid, stats(spec, &p, calls, errors, 0))
 }
 
 /// Point utile aux tests : position d'un pixel.
@@ -576,6 +592,25 @@ mod tests {
         let t = crate::dem::read_geotiff_bytes(&tif).unwrap();
         assert_eq!((t.width, t.height), (1201, 1201));
         assert!((t.lon0 - 5.0).abs() < 1e-12 && (t.lat0 - 46.0).abs() < 1e-12);
+        assert_eq!(t.data, data);
+    }
+
+    #[test]
+    fn geotiff_pixel_is_point_roundtrip() {
+        let data: Vec<f32> = (0..7 * 5).map(|i| i as f32).collect();
+        let geo = crate::raster_out::GeoRef {
+            west: 5.0,
+            north: 46.0,
+            dlon: 1.0 / 1200.0,
+            dlat: 1.0 / 1200.0,
+            pixel_is_point: true,
+        };
+        let tif = crate::raster_out::geotiff_f32(7, 5, &data, &geo, None).unwrap();
+        let t = crate::dem::read_geotiff_bytes(&tif).unwrap();
+        // PixelIsPoint: the tiepoint is the centre of the (0,0) pixel, so no
+        // half-pixel shift is applied when reading it back.
+        assert!((t.lon0 - 5.0).abs() < 1e-12);
+        assert!((t.lat0 - 46.0).abs() < 1e-12);
         assert_eq!(t.data, data);
     }
 }

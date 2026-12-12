@@ -79,7 +79,7 @@
         </select>
       </div>
       <div><label>ITM computation</label>
-        <select id="cov-fast" title="Exact: reference computation at every pixel. Near-exact: accelerated horizons, same result (about 1.4× faster). Fast: Δh recomputed every 50 steps and interpolated in between (2 to 3× faster, 99.7 % of pixels within 3 dB).">
+        <select id="cov-fast" title="Exact: reference computation at every pixel. Near-exact: accelerated horizons; a very close but not bit-identical result (about 1 m at 100 km, ×1.4 faster). Fast: Δh recomputed every 50 steps and interpolated in between (2 to 3× faster, 99.7 % of pixels within 3 dB).">
           <option value="0">Exact</option>
           <option value="1">Near-exact (×1.4)</option>
           <option value="50">Fast, approximate (×2.5)</option>
@@ -181,7 +181,7 @@
   <div id="profile-panel" hidden>
     <div class="ph">
       <strong>Terrain profile</strong>
-      <span class="muted" id="profile-legend">terrain (k = 4/3) · line of sight · 1st Fresnel zone</span>
+      <span class="muted" id="profile-legend">terrain (ITM effective Earth radius) · line of sight · 1st Fresnel zone</span>
       <button id="btn-profile-close" title="Close">✕</button>
     </div>
     <canvas id="profile"></canvas>
