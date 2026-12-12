@@ -1,6 +1,6 @@
 /* ITM web UI — plain JavaScript (Leaflet only), no build step.
  * Browser version: the /v1/* routes are served locally by backend.js (WebAssembly). */
-import { handle, POOL_SIZE } from './backend.js';
+import { handle, POOL_SIZE, geotiff, invalidateTiles } from './backend.js';
 import { importTile, cacheInfo, clearCache } from './tiles.js';
 
 (() => {
@@ -39,6 +39,28 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     frequency_mhz: 446.1, polarization: 'vertical', climate: 'continental_temperate', epsilon: 15, sigma: 0.005,
     n0: 301, mdvar: 12, time: 50, location: 50, situation: 50, rx_gain_dbi: 0, default_eirp_dbm: 30,
   };
+  const RADIO_RANGES = {
+    frequency_mhz: [20, 20000], epsilon: [1, 1000], sigma: [1e-6, 100], n0: [250, 400],
+    time: [0.01, 99.99], location: [0.01, 99.99], situation: [0.01, 99.99],
+    rx_gain_dbi: [-100, 100], default_eirp_dbm: [-100, 200],
+  };
+  const CLIMATES = ['equatorial', 'continental_subtropical', 'maritime_subtropical', 'desert',
+    'continental_temperate', 'maritime_temperate_over_land', 'maritime_temperate_over_sea'];
+  const MDVARS = [0, 1, 2, 3, 12, 13, 23];
+  /** Keeps only valid radio parameters (also sanitizes an old localStorage state). */
+  function sanitizeRadio(src) {
+    const r = { ...DEFAULT_RADIO };
+    if (!src || typeof src !== 'object') return r;
+    for (const [k, [lo, hi]] of Object.entries(RADIO_RANGES)) {
+      const v = +src[k];
+      if (Number.isFinite(v) && v >= lo && v <= hi) r[k] = v;
+    }
+    if (src.polarization === 'vertical' || src.polarization === 'horizontal') r.polarization = src.polarization;
+    if (CLIMATES.includes(src.climate)) r.climate = src.climate;
+    const mdvar = +src.mdvar;
+    if (MDVARS.includes(mdvar)) r.mdvar = mdvar;
+    return r;
+  }
   const QUANTITIES = {
     rx_power: { label: 'Received power', unit: 'dBm', weak: -120, strong: -40 },
     field_strength: { label: 'Field strength', unit: 'dBµV/m', weak: 20, strong: 100 },
@@ -51,7 +73,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
   let state;
   try { state = JSON.parse(localStorage.getItem(STORE)) || {}; } catch { state = {}; }
   state.sites ??= [];
-  state.radio = { ...DEFAULT_RADIO, ...(state.radio || {}) };
+  state.radio = sanitizeRadio(state.radio || {});
   state.view ??= { center: [46.6, 2.4], zoom: 6 };
   const save = () => { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch { /* stockage indisponible */ } };
 
@@ -237,19 +259,29 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
       const j = JSON.parse(await f.text());
       const list = Array.isArray(j) ? j : j.sites;
       if (!Array.isArray(list)) throw new Error('file has no "sites" list');
-      let n = 0;
+      let n = 0, skipped = 0;
       for (const s of list) {
-        if (!isFinite(s.lat) || !isFinite(s.lon)) continue;
+        if (!s || typeof s !== 'object') { skipped++; continue; }
+        const lat = +s.lat, lon = +s.lon;
+        if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 85 || Math.abs(lon) > 180) {
+          skipped++;
+          continue;
+        }
+        const height = +s.height_m, eirp = +s.eirp_dbm;
         state.sites.push({
-          id: uid(), name: String(s.name || `Site ${state.sites.length + 1}`), lat: +s.lat, lon: +s.lon,
-          height_m: isFinite(s.height_m) ? +s.height_m : 20, eirp_dbm: isFinite(s.eirp_dbm) ? +s.eirp_dbm : state.radio.default_eirp_dbm,
+          id: uid(), name: String(s.name || `Site ${state.sites.length + 1}`), lat, lon,
+          height_m: Number.isFinite(height) ? Math.min(3000, Math.max(0.5, height)) : 20,
+          eirp_dbm: Number.isFinite(eirp) ? Math.min(200, Math.max(-100, eirp)) : state.radio.default_eirp_dbm,
           color: /^#[0-9a-f]{6}$/i.test(s.color) ? s.color : SITE_COLORS[state.sites.length % SITE_COLORS.length],
         });
         n++;
       }
-      if (j.radio && confirm('The file also contains radio parameters. Apply them?')) { state.radio = { ...DEFAULT_RADIO, ...j.radio }; loadRadioForm(); }
+      if (j.radio && confirm('The file also contains radio parameters. Apply them?')) {
+        state.radio = sanitizeRadio(j.radio);
+        loadRadioForm();
+      }
       save(); state.sites.forEach(syncMarker); renderSites();
-      toast(`${n} site(s) imported.`, 'ok');
+      toast(`${n} site(s) imported.${skipped ? ` ${skipped} skipped (invalid coordinates).` : ''}`, skipped ? '' : 'ok');
       if (n) map.fitBounds(L.latLngBounds(state.sites.map(s => [s.lat, s.lon])).pad(0.2));
     } catch (err) { toast('Import failed: ' + err.message, 'error'); }
   });
@@ -295,7 +327,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
       const j = await (await api('/v1/p2p', { method: 'POST', body: JSON.stringify(body) })).json();
       linkLine?.remove();
       linkLine = L.polyline(greatCircle(tx, rx, 64), { color: tx.color, weight: 3, opacity: 0.85, dashArray: '6 4' }).addTo(map);
-      profile = { elev: j.profile.elevations_m, step: j.profile.step_m, ht: tx.height_m, hr, f: state.radio.frequency_mhz, tx, rx };
+      profile = { elev: j.profile.elevations_m, step: j.profile.step_m, ht: tx.height_m, hr, f: state.radio.frequency_mhz, tx, rx, gamma_e: j.intermediate?.gamma_e };
       const clr = fresnelClearance(profile);
       renderLinkResult(j, tx, clr);
       openProfile();
@@ -347,16 +379,17 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
   }
   const greatCircle = (a, b, n) => Array.from({ length: n + 1 }, (_, i) => interp(a, b, i / n));
 
-  // ---------------------------------------------------------------- profil de terrain
-  const RE_EFF = 6371000 * 4 / 3;
+  // ---------------------------------------------------------------- terrain profile
+  const RE_EFF_DEFAULT = 6371000 * 4 / 3;
   function profileSeries(p) {
     const n = p.elev.length - 1, D = n * p.step, lambda = 299.792458 / p.f;
     const z0 = p.elev[0] + p.ht, z1 = p.elev[n] + p.hr;
+    const re = p.gamma_e > 0 ? 1 / p.gamma_e : RE_EFF_DEFAULT;
     const xs = [], ter = [], los = [], r1 = [];
     for (let i = 0; i <= n; i++) {
       const x = i * p.step;
       xs.push(x);
-      ter.push(p.elev[i] + x * (D - x) / (2 * RE_EFF));
+      ter.push(p.elev[i] + x * (D - x) / (2 * re));
       los.push(z0 + (z1 - z0) * x / D);
       r1.push(Math.sqrt(lambda * x * (D - x) / D));
     }
@@ -510,18 +543,26 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
 
   // Colorise la grille (EPSG:4326, lignes linéaires en latitude) en la reprojetant
   // ligne par ligne en Web Mercator pour un calage exact sous Leaflet.
+  const MAX_CANVAS_PIXELS = 16_000_000; // Safari / iOS limit canvas area (about 16 M px)
+  const MAX_CANVAS_SIDE = 4096;
   function renderLayer(ly) {
     const { width: W, height: H, data, bounds: b } = ly;
     const cv = ly.canvas || (ly.canvas = document.createElement('canvas'));
-    cv.width = W; cv.height = H;
-    const ctx = cv.getContext('2d'), img = ctx.createImageData(W, H), px = img.data;
+    // Full-resolution GeoTIFF export is unaffected; the screen overlay is
+    // downsampled when the grid exceeds the platform canvas limits.
+    const scale = Math.min(1, MAX_CANVAS_SIDE / W, MAX_CANVAS_SIDE / H, Math.sqrt(MAX_CANVAS_PIXELS / (W * H)));
+    const CW = Math.max(1, Math.round(W * scale)), CH = Math.max(1, Math.round(H * scale));
+    ly.display_scale = scale;
+    cv.width = CW; cv.height = CH;
+    const ctx = cv.getContext('2d'), img = ctx.createImageData(CW, CH), px = img.data;
     const yN = mercY(b.north), yS = mercY(b.south), dlat = (b.north - b.south) / H, span = ly.strong - ly.weak;
-    for (let j = 0; j < H; j++) {
-      const lat = invMercY(yN - (j + 0.5) * (yN - yS) / H);
+    for (let j = 0; j < CH; j++) {
+      const lat = invMercY(yN - (j + 0.5) * (yN - yS) / CH);
       const r = Math.min(H - 1, Math.max(0, Math.floor((b.north - lat) / dlat)));
-      const src = r * W, dst = j * W * 4;
-      for (let i = 0; i < W; i++) {
-        const v = data[src + i], o = dst + i * 4;
+      const src = r * W, dst = j * CW * 4;
+      for (let i = 0; i < CW; i++) {
+        const c = Math.min(W - 1, Math.floor((i + 0.5) * W / CW));
+        const v = data[src + c], o = dst + i * 4;
         const t = (v - ly.weak) / span;
         if (!(t >= 0)) { px[o + 3] = 0; continue; } // NaN ou sous le seuil : transparent
         const k = (t >= 1 ? 255 : (t * 255) | 0) * 3;
@@ -647,9 +688,10 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
       e.target.disabled = true;
       e.target.innerHTML = '<span class="spinner" style="border-color:#ccc;border-top-color:#2563eb"></span>';
       try {
-        const r = await api('/v1/coverage', { method: 'POST', body: JSON.stringify({ ...ly.req, format: 'geotiff' }) });
-        download(await r.blob(), `coverage_${ly.site}_${ly.quantity}_${ly.req.frequency_mhz}MHz.tif`);
-      } catch (err) { toast('GeoTIFF : ' + err.message, 'error'); }
+        // The grid is already in memory: no coverage recomputation, no 503.
+        const blob = await geotiff(ly);
+        download(blob, `coverage_${ly.site}_${ly.quantity}_${ly.req.frequency_mhz}MHz.tif`);
+      } catch (err) { toast('GeoTIFF: ' + err.message, 'error'); }
       e.target.disabled = false;
       e.target.textContent = 'GeoTIFF';
     }
@@ -676,6 +718,9 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     $('#st-val').textContent = v ? '· ' + v : '';
     clearTimeout(elevTimer);
     elevTimer = setTimeout(async () => {
+      // Never query a worker that is busy with a coverage (and never download a
+      // DEM tile just for the hover readout; the GET route only uses the cache).
+      if (covAbort) { $('#st-elev').textContent = ''; return; }
       const ll = lastMove;
       elevCtrl?.abort();
       elevCtrl = new AbortController();
@@ -683,7 +728,9 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
         const r = await api(`/v1/elevation?lat=${ll.lat}&lon=${ll.lng}`, { signal: elevCtrl.signal });
         const j = await r.json();
         if (ll === lastMove && j.elevation_m != null) $('#st-elev').textContent = `· elev. ${fmt(j.elevation_m, 0)} m`;
-      } catch { }
+      } catch {
+        if (ll === lastMove) $('#st-elev').textContent = '';
+      }
     }, 300);
   });
 
@@ -702,8 +749,12 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
   for (const [sel, k] of Object.entries(RF)) {
     $(sel).addEventListener('change', e => {
       const el = e.target;
-      const v = el.tagName === 'SELECT' && k !== 'mdvar' ? el.value : parseFloat(el.value);
-      if (typeof v === 'number' && !isFinite(v)) { el.value = state.radio[k]; return; }
+      let v = el.tagName === 'SELECT' && k !== 'mdvar' ? el.value : parseFloat(el.value);
+      if (typeof v === 'number') {
+        if (!isFinite(v)) { el.value = state.radio[k]; return; }
+        const [lo, hi] = RADIO_RANGES[k] || [-Infinity, Infinity];
+        v = Math.min(hi, Math.max(lo, v));
+      }
       state.radio[k] = v;
       save(); loadRadioForm();
     });
@@ -745,16 +796,23 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
   }
   $('#dem-import').addEventListener('change', async e => {
     let ok = 0;
+    const keys = [];
     for (const f of e.target.files) {
       try {
         const buf = await f.arrayBuffer();
         const [key] = JSON.parse(await handleTileKey(buf));
         await importTile(key.name, buf);
+        keys.push(key);
         ok++;
       } catch (err) { toast(`${f.name}: ${err.message}`, 'error'); }
     }
     e.target.value = '';
-    if (ok) toast(`${ok} tile${ok === 1 ? '' : 's'} imported.`, 'ok');
+    if (ok) {
+      // A running coverage holds the old tiles (and would fail on unload).
+      covAbort?.abort();
+      invalidateTiles(keys);
+      toast(`${ok} tile${ok === 1 ? '' : 's'} imported.`, 'ok');
+    }
     showDemCache();
   });
   async function handleTileKey(buf) {
@@ -762,10 +820,14 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     return r.text();
   }
   $('#btn-dem-clear').addEventListener('click', async () => {
+    covAbort?.abort();
     await clearCache();
+    invalidateTiles();
     toast('Tile cache cleared.');
     showDemCache();
   });
   showDemCache();
-  if (!state.sites.length) showTab('sites');
+  if (state.sites.length === 0) showTab('sites');
+  // Keep the tile cache when the browser is under storage pressure.
+  navigator.storage?.persist?.().catch(() => { });
 })();

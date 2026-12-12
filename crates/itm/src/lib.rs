@@ -156,7 +156,7 @@ impl std::error::Error for ItmError {}
 
 impl std::fmt::Display for ItmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ITM erreur {}: {}", self.code(), self.message())
+        write!(f, "ITM error {}: {}", self.code(), self.message())
     }
 }
 
@@ -264,6 +264,8 @@ pub struct Intermediate {
     pub d_hzn_m: [f64; 2],
     pub h_e_m: [f64; 2],
     pub n_s: f64,
+    /// Effective Earth curvature (1/m); effective Earth radius = 1 / gamma_e.
+    pub gamma_e: f64,
     pub theta_hzn: [f64; 2],
     pub mode: PropMode,
     /// Horizons radio trouvés sur le profil réel (m)
@@ -445,6 +447,7 @@ pub(crate) fn finish(
             d_hzn_m: qp.d_hzn_m,
             h_e_m: qp.h_e_m,
             n_s,
+            gamma_e,
             theta_hzn: qp.theta_hzn,
             mode,
             terrain_d_hzn_m: qp.terrain_d_hzn_m,

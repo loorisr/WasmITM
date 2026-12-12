@@ -32,7 +32,7 @@ jobs:
           tool: wasm-bindgen@0.2.130
 
       - name: Tests
-        run: cargo test --release
+        run: cargo test --release --locked
 
       - name: Compilation WebAssembly
         run: ./build.sh

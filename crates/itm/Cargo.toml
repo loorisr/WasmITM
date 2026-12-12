@@ -2,7 +2,7 @@
 name = "itm"
 version = "0.2.0"
 edition = "2021"
-description = "Portage Rust pur du modèle ITM (Longley-Rice) de la NTIA, mode point à point"
+description = "Pure Rust port of the NTIA ITM (Longley-Rice) point-to-point model"
 license = "AGPL-3.0-only"
 
 [dependencies]
