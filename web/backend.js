@@ -136,8 +136,11 @@ async function withTiles(keysJson, workers, onProgress, pin = null, cacheOnly = 
   } catch (e) {
     throw new ApiError(502, `DEM access: ${e.message}`);
   }
-  if (cacheOnly && list.some(t => t.bytes === undefined)) {
-    throw new ApiError(404, 'DEM tile not in cache');
+  if (list.some(t => t.bytes === undefined)) {
+    // `undefined` only comes from a cache-only lookup; never let a worker load
+    // it as sea (0 m).
+    if (cacheOnly) throw new ApiError(404, 'DEM tile not in cache');
+    throw new ApiError(500, 'DEM tile not loaded');
   }
   await Promise.all(workers.map(w => w.tiles(list, pin)));
 }

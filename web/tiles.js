@@ -80,12 +80,18 @@ export function getTile(key, onEvent, cacheOnly = false) {
     remember(name, b);
     return Promise.resolve(b);
   }
-  if (!inflight.has(name)) {
-    inflight.set(name, load(key, onEvent, cacheOnly)
+  // A full load must never share a cache-only lookup: that promise may resolve
+  // to `undefined` (not cached), which a worker would load as sea (0 m).
+  // A cache-only lookup may share a full load (it just waits for the download).
+  const full = inflight.get(name);
+  if (full) return full;
+  const ik = cacheOnly ? `${name}|cache` : name;
+  if (!inflight.has(ik)) {
+    inflight.set(ik, load(key, onEvent, cacheOnly)
       .then(b => { if (b !== undefined) remember(name, b); return b; })
-      .finally(() => inflight.delete(name)));
+      .finally(() => inflight.delete(ik)));
   }
-  return inflight.get(name);
+  return inflight.get(ik);
 }
 
 /** Loads a tile list (at most 4 downloads in parallel). */
