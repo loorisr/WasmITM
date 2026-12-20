@@ -246,12 +246,29 @@ impl TileSet {
     /// Altitude (m) by bilinear interpolation; 0 m for the sea, NaN when the
     /// containing tile is not loaded (see [`TileSet::take_missing`]).
     pub fn elevation(&self, lat: f64, lon: f64) -> f64 {
+        self.elevation_near(lat, lon, &mut None)
+    }
+
+    /// Like [`TileSet::elevation`] for a run of neighbouring points: `last` keeps the
+    /// last tile used, to avoid looking it up again for each point.
+    pub fn elevation_near<'a>(
+        &'a self,
+        lat: f64,
+        lon: f64,
+        last: &mut Option<(TileKey, &'a Tile)>,
+    ) -> f64 {
         let lon = normalize_lon(lon);
         let key = TileKey::containing(lat, lon);
-        let t = match self.tiles.get(&key) {
-            Some(Some(t)) => t,
-            Some(None) => return 0.0,
-            None => return self.note_missing(key),
+        let t = match *last {
+            Some((k, t)) if k == key => t,
+            _ => match self.tiles.get(&key) {
+                Some(Some(t)) => {
+                    *last = Some((key, t));
+                    t
+                }
+                Some(None) => return 0.0,
+                None => return self.note_missing(key),
+            },
         };
         let fc = (lon - t.lon0) / t.dlon;
         let fr = (t.lat0 - lat) / t.dlat;

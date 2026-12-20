@@ -308,6 +308,12 @@ struct P2pResponse {
     path_geometry: &'static str,
     distance_km: f64,
     bearing_deg: f64,
+    /// Élévation du trajet au départ : vers le récepteur, ou vers l'horizon s'il est masqué
+    departure_angle_deg: f64,
+    /// Atténuation de l'antenne directive dans cette direction, déjà comptée dans la puissance
+    /// et le champ mais pas dans `path_loss_db`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tx_antenna_attenuation_db: Option<f64>,
     tx_ground_m: f64,
     rx_ground_m: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -329,7 +335,10 @@ struct WarningsOut {
 #[derive(Serialize)]
 struct ProfileOut {
     step_m: f64,
+    /// Altitudes du MNE, sans le sursol
     elevations_m: Vec<f64>,
+    /// Profil utilisé par le calcul, sursol compris
+    obstacles_m: Vec<f64>,
 }
 
 struct P2pChecked {
@@ -353,6 +362,9 @@ fn p2p_check(body: &str) -> Result<P2pChecked, AppError> {
     check_point(a, "tx")?;
     check_point(b, "rx")?;
     let params = req.itm.to_params(req.tx.height_m, req.rx.height_m)?;
+    if let Some(ant) = &req.budget.tx_antenna {
+        ant.validate()?;
+    }
     let d = geo::distance(a, b);
     if d < 100.0 {
         return Err(AppError::bad_request("tx-rx distance too short (< 100 m)"));
@@ -363,10 +375,15 @@ fn p2p_check(body: &str) -> Result<P2pChecked, AppError> {
             LIMITS.max_p2p_km
         )));
     }
-    let step = req
-        .profile_step_m
-        .unwrap_or(LIMITS.profile_step_m)
-        .clamp(10.0, 1000.0);
+    // Avec du sursol, toujours le pas de la carte : le dégagement au pied des antennes fait un
+    // pas, donc la perte dépendrait du pas demandé.
+    let step = if req.itm.clutter_height_m > 0.0 {
+        coverage::ARCSEC3_M
+    } else {
+        req.profile_step_m
+            .unwrap_or(LIMITS.profile_step_m)
+            .clamp(10.0, 1000.0)
+    };
     Ok(P2pChecked {
         req,
         a,
@@ -417,16 +434,25 @@ pub fn p2p(body: &str) -> JsResult<String> {
                 )));
             }
         }
-        let r = itm::p2p(&params, &elev, real_step)?;
+        let mut raised = itm::raise_clutter(&elev, req.itm.clutter_height_m);
+        raised[elev.len() - 1] = elev[elev.len() - 1];
+        let r = itm::p2p(&params, &raised, real_step)?;
         let iv = r.intermediate;
+        let brg = geo::bearing(a, b);
+        let departure = iv.terrain_theta_hzn[0];
+        let att = req
+            .budget
+            .tx_antenna
+            .map(|ant| ant.attenuation_db(brg, departure));
+        let link_loss = r.loss_db + att.unwrap_or(0.0);
         let rx_power = req
             .budget
             .eirp_dbm
-            .map(|p| rx_power_dbm(p, req.budget.rx_gain_dbi, r.loss_db));
+            .map(|p| rx_power_dbm(p, req.budget.rx_gain_dbi, link_loss));
         let field = req
             .budget
             .eirp_dbm
-            .map(|p| field_strength_dbuvm(p, r.loss_db, params.f_mhz));
+            .map(|p| field_strength_dbuvm(p, link_loss, params.f_mhz));
         let resp = P2pResponse {
             path_loss_db: r.loss_db,
             free_space_loss_db: iv.a_fs_db,
@@ -434,7 +460,9 @@ pub fn p2p(body: &str) -> JsResult<String> {
             mode: iv.mode.as_str(),
             path_geometry: iv.path_geometry.as_str(),
             distance_km: dist / 1000.0,
-            bearing_deg: geo::bearing(a, b).to_degrees(),
+            bearing_deg: brg.to_degrees(),
+            departure_angle_deg: departure.to_degrees(),
+            tx_antenna_attenuation_db: att,
             tx_ground_m: elev[0],
             rx_ground_m: *elev.last().unwrap(),
             rx_power_dbm: rx_power,
@@ -456,6 +484,7 @@ pub fn p2p(body: &str) -> JsResult<String> {
             profile: req.include_profile.then_some(ProfileOut {
                 step_m: real_step,
                 elevations_m: elev,
+                obstacles_m: raised,
             }),
         };
         Ok(serde_json::to_string(&resp)?)
@@ -576,6 +605,9 @@ fn coverage_check(body: &str) -> Result<(CoverageRequest, CoverageSpec), AppErro
         ));
     }
     let params = req.itm.to_params(req.tx.height_m, req.rx_height_m)?;
+    if let Some(ant) = &req.budget.tx_antenna {
+        ant.validate()?;
+    }
     let fast = req.fast.stride();
     if fast > 100_000 {
         return Err(AppError::bad_request(
@@ -587,6 +619,12 @@ fn coverage_check(body: &str) -> Result<(CoverageRequest, CoverageSpec), AppErro
         radius_m: req.radius_km * 1000.0,
         downsample: req.downsample,
         params,
+        clutter_m: req.itm.clutter_height_m,
+        // `path_loss` reste la perte de propagation seule.
+        antenna: req
+            .budget
+            .tx_antenna
+            .filter(|_| req.output != Quantity::PathLoss),
         max_radials: lim.max_radials,
         interp: req.interp,
         fast,
@@ -792,6 +830,74 @@ mod tests {
     use super::*;
 
     const P2P: &str = r#"{"tx":{"lat":45,"lon":5,"height_m":30},"radius_km":1,"frequency_mhz":145"#;
+
+    /// 10 km link to the north over synthetic relief, with the `extra` JSON fields.
+    fn link(extra: &str) -> serde_json::Value {
+        let n = 1201;
+        ST.with_borrow_mut(|s| {
+            s.tiles.insert(
+                TileKey { lat: 45, lon: 5 },
+                Some(dem::Tile {
+                    width: n,
+                    height: n,
+                    lon0: 5.0,
+                    lat0: 46.0,
+                    dlon: 1.0 / 1200.0,
+                    dlat: 1.0 / 1200.0,
+                    data: (0..n * n)
+                        .map(|i| 300.0 + 30.0 * ((i / n) as f32 / 9.0).sin())
+                        .collect(),
+                }),
+            )
+        });
+        let body = format!(
+            r#"{{"tx":{{"lat":45.5,"lon":5.3,"height_m":20}},"rx":{{"lat":45.59,"lon":5.3,"height_m":2}},
+            "frequency_mhz":446,"eirp_dbm":50,"include_profile":true{extra}}}"#
+        );
+        serde_json::from_str(&p2p(&body).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn link_antenna_and_clutter() {
+        let num = |v: &serde_json::Value, k: &str| v[k].as_f64().unwrap();
+        let bare = link("");
+        // Antenna pointing away: 30 dB less power and field, same path loss.
+        let back = link(r#","tx_antenna":{"azimuth_deg":180}"#);
+        assert_eq!(num(&back, "path_loss_db"), num(&bare, "path_loss_db"));
+        for k in ["rx_power_dbm", "field_strength_dbuvm"] {
+            assert!((num(&bare, k) - num(&back, k) - 30.0).abs() < 1e-9, "{k}");
+        }
+        // Clutter: none at the foot of the antennas, whatever the requested step.
+        let clutter = link(r#","clutter_height_m":15"#);
+        assert!(num(&clutter, "path_loss_db") > num(&bare, "path_loss_db"));
+        let get = |k: &str| -> Vec<f64> {
+            serde_json::from_value(clutter["profile"][k].clone()).unwrap()
+        };
+        let (ground, top) = (get("elevations_m"), get("obstacles_m"));
+        let n = ground.len() - 1;
+        assert_eq!((top[0], top[n]), (ground[0], ground[n]));
+        assert_eq!(top[n / 2], ground[n / 2] + 15.0);
+        let other = link(r#","clutter_height_m":15,"profile_step_m":10"#);
+        assert_eq!(num(&other, "path_loss_db"), num(&clutter, "path_loss_db"));
+    }
+
+    #[test]
+    fn coverage_antenna_only_affects_power_and_field() {
+        let ant = r#""eirp_dbm":30,"tx_antenna":{"azimuth_deg":10}"#;
+        let spec = |out: &str| {
+            coverage_check(&format!(r#"{P2P},{ant},"output":"{out}"}}"#))
+                .unwrap_or_else(|e| panic!("{}", e.message))
+                .1
+        };
+        assert!(spec("rx_power").antenna.is_some());
+        assert!(spec("path_loss").antenna.is_none());
+        for bad in [
+            r#""clutter_height_m":101"#,
+            r#""tx_antenna":{"azimuth_deg":400}"#,
+        ] {
+            assert!(coverage_check(&format!("{P2P},{bad}}}")).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn fast_option_error_is_clear() {

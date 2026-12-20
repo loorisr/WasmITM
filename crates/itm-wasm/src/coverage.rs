@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dem::TileSet;
 use crate::geo::{bearing, distance, radial_profile, LatLon, EARTH_R};
+use crate::radio::TxAntenna;
 
 pub struct CoverageSpec {
     pub tx: LatLon,
@@ -29,6 +30,10 @@ pub struct CoverageSpec {
     /// 1 = grille native GLO-90 ; 2, 4… = un pixel GLO-90 sur N (aperçu rapide)
     pub downsample: u32,
     pub params: itm::P2pParams,
+    /// Sursol uniforme (m), voir `itm::raise_clutter` ; 0 = aucun
+    pub clutter_m: f64,
+    /// Antenne directive : son atténuation est ajoutée à l'affaiblissement de chaque point
+    pub antenna: Option<TxAntenna>,
     pub max_radials: usize,
     pub interp: Interp,
     /// Mode ITM rapide, approché (comme `-fast N` de Signal-Server) : 0 = exact (défaut) ;
@@ -40,7 +45,9 @@ pub struct CoverageSpec {
 enum RadialItm<'a> {
     Exact {
         params: &'a itm::P2pParams,
-        elev: &'a [f64],
+        ground: &'a [f64],
+        /// Profil avec sursol
+        elev: Vec<f64>,
         step: f64,
         hint: itm::DeltaHHint,
     },
@@ -48,32 +55,60 @@ enum RadialItm<'a> {
 }
 
 impl<'a> RadialItm<'a> {
-    fn new(spec: &'a CoverageSpec, elev: &'a [f64], step: f64) -> Self {
+    fn new(spec: &'a CoverageSpec, ground: &'a [f64], step: f64) -> Self {
         if spec.fast > 0 {
-            if let Ok(f) = itm::FastRadial::new(&spec.params, elev, step, spec.fast) {
+            if let Ok(f) =
+                itm::FastRadial::new(&spec.params, ground, step, spec.fast, spec.clutter_m)
+            {
                 return RadialItm::Fast(Box::new(f));
             }
         }
         RadialItm::Exact {
             params: &spec.params,
-            elev,
+            ground,
+            elev: itm::raise_clutter(ground, spec.clutter_m),
             step,
             hint: itm::DeltaHHint::default(),
         }
     }
 
-    #[inline]
-    fn loss(&mut self, k: usize) -> Option<f32> {
-        let r = match self {
+    /// Affaiblissement aux pas `ks` (croissants), antenne comprise, écrit dans `out[k]` ; NaN
+    /// si ITM échoue. Renvoie (appels, erreurs).
+    fn losses(
+        &mut self,
+        ks: impl Iterator<Item = usize>,
+        antenna: Option<&TxAntenna>,
+        azimuth: f64,
+        out: &mut [f32],
+    ) -> (u64, u64) {
+        let (mut calls, mut errors) = (0, 0);
+        let mut store = |k: usize, loss: f64, theta: f64| {
+            calls += 1;
+            errors += u64::from(loss.is_nan());
+            let att = antenna.map_or(0.0, |a| a.attenuation_db(azimuth, theta));
+            out[k] = (loss + att) as f32;
+        };
+        match self {
             RadialItm::Exact {
                 params,
+                ground,
                 elev,
                 step,
                 hint,
-            } => itm::p2p_hinted(params, &elev[..=k], *step, hint),
-            RadialItm::Fast(f) => f.loss(k),
-        };
-        r.ok().map(|r| r.loss_db as f32)
+            } => {
+                for k in ks {
+                    let raised = std::mem::replace(&mut elev[k], ground[k]);
+                    let r = itm::p2p_hinted(params, &elev[..=k], *step, hint);
+                    elev[k] = raised;
+                    match r {
+                        Ok(r) => store(k, r.loss_db, r.intermediate.terrain_theta_hzn[0]),
+                        Err(_) => store(k, f64::NAN, 0.0),
+                    }
+                }
+            }
+            RadialItm::Fast(f) => f.losses(ks, |k, loss, theta| store(k, loss.into(), theta)),
+        }
+        (calls, errors)
     }
 }
 
@@ -312,14 +347,14 @@ pub fn radials(
         if needed.is_empty() {
             // Bilinear : ITM à chaque pas de la radiale.
             let elev = radial_profile(tiles, spec.tx, brg, step, n_steps);
-            let mut eval = RadialItm::new(spec, &elev, step);
-            for (k, v) in row.iter_mut().enumerate().skip(2) {
-                calls += 1;
-                match eval.loss(k) {
-                    Some(l) => *v = l,
-                    None => errors += 1,
-                }
-            }
+            let (c, e) = RadialItm::new(spec, &elev, step).losses(
+                2..=n_steps,
+                spec.antenna.as_ref(),
+                brg,
+                row,
+            );
+            calls += c;
+            errors += e;
             // Les deux premiers pas (< 2 pas de l'émetteur) reprennent la valeur du pas 2.
             row[0] = row[2];
             row[1] = row[2];
@@ -330,16 +365,14 @@ pub fn radials(
                 continue;
             };
             let elev = radial_profile(tiles, spec.tx, brg, step, k_max);
-            let mut eval = RadialItm::new(spec, &elev, step);
-            for k in 2..=k_max {
-                if need[k] != 0 {
-                    calls += 1;
-                    match eval.loss(k) {
-                        Some(v) => row[k] = v,
-                        None => errors += 1,
-                    }
-                }
-            }
+            let (c, e) = RadialItm::new(spec, &elev, step).losses(
+                (2..=k_max).filter(|&k| need[k] != 0),
+                spec.antenna.as_ref(),
+                brg,
+                row,
+            );
+            calls += c;
+            errors += e;
         }
     }
     (out, calls, errors)
@@ -551,6 +584,8 @@ mod tests {
                     location: 50.0,
                     situation: 50.0,
                 },
+                clutter_m: 0.0,
+                antenna: None,
                 max_radials: 7200,
                 interp,
                 fast,
@@ -575,6 +610,75 @@ mod tests {
                 .zip(&whole.data)
                 .all(|(a, b)| a.to_bits() == b.to_bits()));
             assert!(whole.data.iter().filter(|v| v.is_finite()).count() > 1000);
+        }
+    }
+
+    /// Clutter and antenna, exact and fast: each pixel equals a link computed by hand.
+    #[test]
+    fn clutter_and_antenna_match_p2p() {
+        let ts = synthetic_tiles();
+        let tx = LatLon {
+            lat: 45.5,
+            lon: 5.5,
+        };
+        let ant = TxAntenna {
+            azimuth_deg: 70.0,
+            pattern: Default::default(),
+            h_beamwidth_deg: 60.0,
+            v_beamwidth_deg: 15.0,
+            front_back_db: 25.0,
+            downtilt_deg: 3.0,
+        };
+        for fast in [0, 1] {
+            let spec = CoverageSpec {
+                tx,
+                radius_m: 15_000.0,
+                downsample: 1,
+                params: itm::P2pParams {
+                    h_tx_m: 30.0,
+                    h_rx_m: 2.0,
+                    f_mhz: 446.0,
+                    ..Default::default()
+                },
+                clutter_m: 15.0,
+                antenna: Some(ant),
+                max_radials: 7200,
+                interp: Interp::Nearest,
+                fast,
+            };
+            let p = plan(&spec);
+            let (polar, _, errors) = radials(
+                &ts,
+                &spec,
+                &p.geom,
+                p.n_steps,
+                &p.needed,
+                0,
+                p.geom.n_radials,
+            );
+            assert_eq!(errors, 0);
+            let (mut front, mut back) = (0, 0);
+            for i in (0..polar.len()).step_by(199) {
+                let (j, k) = (i / p.nk, i % p.nk);
+                if p.needed[i] == 0 || k < 2 {
+                    continue;
+                }
+                let az = TAU * j as f64 / p.geom.n_radials as f64;
+                let ground = radial_profile(&ts, tx, az, p.geom.step_m, k);
+                let mut z = itm::raise_clutter(&ground, 15.0);
+                z[k] = ground[k];
+                let r = itm::p2p(&spec.params, &z, p.geom.step_m).unwrap();
+                let att = ant.attenuation_db(az, r.intermediate.terrain_theta_hzn[0]);
+                let want = r.loss_db + att;
+                assert!(
+                    (polar[i] as f64 - want).abs() < 0.01,
+                    "fast={fast} {j} {k}: {} vs {want}",
+                    polar[i]
+                );
+                front += (att < 3.0) as usize;
+                back += (att == 25.0) as usize;
+            }
+            assert!(front > 20 && back > 20, "{front} {back}");
         }
     }
 

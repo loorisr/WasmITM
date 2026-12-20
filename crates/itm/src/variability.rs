@@ -1,6 +1,6 @@
 //! Variabilité temps/lieux/situations (`Variability.cpp`).
 
-use crate::Warnings;
+use crate::{P2pParams, Warnings};
 
 const A_9000_M: f64 = 9000e3;
 const THIRD: f64 = 1.0 / 3.0;
@@ -64,49 +64,160 @@ fn curve(c1: f64, c2: f64, x1: f64, x2: f64, x3: f64, d_e: f64) -> f64 {
     (c1 + c2 / (1.0 + ((d_e - x2) / x3).powi(2))) * (d_e / x1).powi(2) / (1.0 + (d_e / x1).powi(2))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Valeurs qui ne dépendent que des paramètres de la liaison, calculées une fois par carte.
+#[derive(Debug, Clone, Copy)]
+pub struct VarConsts {
+    /// Indice du climat dans les tables
+    c: usize,
+    /// Mode de variabilité sans ses options +10 / +20
+    mode: i32,
+    plus10: bool,
+    plus20: bool,
+    z_t: f64,
+    z_l: f64,
+    z_s: f64,
+    wn: f64,
+    d_ex_f: f64,
+    g_minus: f64,
+    g_plus: f64,
+}
+
+impl VarConsts {
+    pub fn new(p: &P2pParams) -> Self {
+        let mut z_t = inverse_ccdf(p.time / 100.0);
+        let mut z_l = inverse_ccdf(p.location / 100.0);
+        let z_s = inverse_ccdf(p.situation / 100.0);
+        let c = (p.climate as i32 - 1) as usize;
+        let wn = p.f_mhz / 47.7;
+        let mut mode = p.mdvar;
+        let plus20 = mode >= 20;
+        if plus20 {
+            mode -= 20;
+        }
+        let plus10 = mode >= 10;
+        if plus10 {
+            mode -= 10;
+        }
+        if mode == SINGLE_MESSAGE {
+            z_t = z_s;
+            z_l = z_s;
+        } else if mode == ACCIDENTAL {
+            z_l = z_s;
+        } else if mode == MOBILE {
+            z_l = z_t;
+        }
+        let q = (0.133 * wn).ln();
+        Self {
+            c,
+            mode,
+            plus10,
+            plus20,
+            z_t,
+            z_l,
+            z_s,
+            wn,
+            d_ex_f: (575.7e12 / wn).powf(THIRD),
+            g_minus: BFM1[c] + BFM2[c] / ((BFM3[c] * q).powi(2) + 1.0),
+            g_plus: BFP1[c] + BFP2[c] / ((BFP3[c] * q).powi(2) + 1.0),
+        }
+    }
+}
+
+/// [`VarConsts`] en `f32`, branches déjà résolues : chaque terme a un facteur, nul s'il ne
+/// s'applique pas. Une courbe est `[c1, c2, x1, x2, x3]`.
+pub(crate) struct VarConstsF32 {
+    pub d_ex_f: f32,
+    pub sigma_s_on: f32,
+    pub sigma_l_on: f32,
+    pub v_med: [f32; 5],
+    pub sigma_t: [f32; 5],
+    pub sigma_t_f: f32,
+    pub yt2_f: f32,
+    pub yl2_f: f32,
+    pub yr_t: f32,
+    pub yr_l: f32,
+    pub yr_tl: f32,
+    pub ys_t2: f32,
+    pub ys_l2: f32,
+    pub z_s: f32,
+}
+
+impl VarConsts {
+    pub(crate) fn to_f32(self) -> VarConstsF32 {
+        let (c, m, z_t, z_l, z_s) = (self.c, self.mode, self.z_t, self.z_l, self.z_s);
+        let on = |b: bool| f32::from(u8::from(b));
+        let when = |b: bool, v: f64| if b { v as f32 } else { 0.0 };
+        let minus = z_t < 0.0;
+        let f = if minus {
+            self.g_minus
+        } else if z_t <= Z_D[c] {
+            self.g_plus
+        } else {
+            self.g_plus * (C_D[c] + (1.0 - C_D[c]) * Z_D[c] / z_t)
+        };
+        let single = m == SINGLE_MESSAGE;
+        let accidental = m == ACCIDENTAL;
+        let mobile = m == MOBILE;
+        let broadcast = !(single || accidental || mobile);
+        let zs2 = z_s * z_s;
+        VarConstsF32 {
+            d_ex_f: self.d_ex_f as f32,
+            sigma_s_on: on(!self.plus20),
+            sigma_l_on: on(!self.plus10),
+            v_med: ALL_YEAR.map(|row| row[c] as f32),
+            sigma_t: if minus {
+                [BSM1, BSM2, XSM1, XSM2, XSM3]
+            } else {
+                [BSP1, BSP2, XSP1, XSP2, XSP3]
+            }
+            .map(|row| row[c] as f32),
+            sigma_t_f: f as f32,
+            yt2_f: (z_t * z_t / (7.8 + zs2)) as f32,
+            yl2_f: (z_l * z_l / (24.0 + zs2)) as f32,
+            yr_t: when(accidental || broadcast, z_t),
+            yr_l: when(broadcast, z_l),
+            yr_tl: when(mobile, z_t),
+            ys_t2: on(single),
+            ys_l2: on(single || accidental),
+            z_s: z_s as f32,
+        }
+    }
+}
+
 pub fn variability(
-    time: f64,
-    location: f64,
-    situation: f64,
+    vc: &VarConsts,
     h_e: [f64; 2],
     delta_h: f64,
-    f_mhz: f64,
     d: f64,
     a_ref: f64,
-    climate: i32,
-    mdvar: i32,
     w: &mut Warnings,
 ) -> f64 {
-    let mut z_t = inverse_ccdf(time / 100.0);
-    let mut z_l = inverse_ccdf(location / 100.0);
-    let z_s = inverse_ccdf(situation / 100.0);
-    let c = (climate - 1) as usize;
-    let wn = f_mhz / 47.7;
+    let VarConsts {
+        c,
+        mode: m,
+        plus10,
+        plus20,
+        z_t,
+        z_l,
+        z_s,
+        wn,
+        d_ex_f,
+        g_minus,
+        g_plus,
+    } = *vc;
 
-    let d_ex = (2.0 * A_9000_M * h_e[0]).sqrt()
-        + (2.0 * A_9000_M * h_e[1]).sqrt()
-        + (575.7e12 / wn).powf(THIRD);
+    let d_ex = (2.0 * A_9000_M * h_e[0]).sqrt() + (2.0 * A_9000_M * h_e[1]).sqrt() + d_ex_f;
     let d_e = if d < d_ex {
         130e3 * d / d_ex
     } else {
         130e3 + d - d_ex
     };
 
-    let mut m = mdvar;
-    let plus20 = m >= 20;
-    if plus20 {
-        m -= 20;
-    }
     let sigma_s = if plus20 {
         0.0
     } else {
         5.0 + 3.0 * (-d_e / 100e3).exp()
     };
-    let plus10 = m >= 10;
-    if plus10 {
-        m -= 10;
-    }
 
     let v_med = curve(
         ALL_YEAR[0][c],
@@ -116,15 +227,6 @@ pub fn variability(
         ALL_YEAR[4][c],
         d_e,
     );
-
-    if m == SINGLE_MESSAGE {
-        z_t = z_s;
-        z_l = z_s;
-    } else if m == ACCIDENTAL {
-        z_l = z_s;
-    } else if m == MOBILE {
-        z_l = z_t;
-    }
 
     if z_t.abs() > 3.10 || z_l.abs() > 3.10 || z_s.abs() > 3.10 {
         w.set(Warnings::EXTREME_VARIABILITIES);
@@ -138,9 +240,6 @@ pub fn variability(
     };
     let y_l = sigma_l * z_l;
 
-    let q = (0.133 * wn).ln();
-    let g_minus = BFM1[c] + BFM2[c] / ((BFM3[c] * q).powi(2) + 1.0);
-    let g_plus = BFP1[c] + BFP2[c] / ((BFP3[c] * q).powi(2) + 1.0);
     let sigma_t_minus = curve(BSM1[c], BSM2[c], XSM1[c], XSM2[c], XSM3[c], d_e) * g_minus;
     let sigma_t_plus = curve(BSP1[c], BSP2[c], XSP1[c], XSP2[c], XSP3[c], d_e) * g_plus;
     let sigma_td = C_D[c] * sigma_t_plus;

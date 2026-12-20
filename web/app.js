@@ -37,12 +37,46 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
   ];
   const DEFAULT_RADIO = {
     frequency_mhz: 446.1, polarization: 'vertical', climate: 'continental_temperate', epsilon: 15, sigma: 0.005,
-    n0: 301, mdvar: 12, time: 50, location: 50, situation: 50, rx_gain_dbi: 0, default_eirp_dbm: 30,
+    n0: 301, mdvar: 12, time: 50, location: 50, situation: 50, rx_gain_dbi: 0, default_eirp_dbm: 30, clutter_height_m: 0,
+  };
+  // Directional antenna: [field, label, default, min, max]; same bounds as the Rust code,
+  // except the gain, which is only used here to compute the EIRP.
+  const ANTENNA = [
+    ['gain_dbi', 'Gain (dBi)', 0, -20, 60],
+    ['azimuth_deg', 'Azimuth (°)', 0, 0, 360], ['h_beamwidth_deg', 'Horiz. beam (°)', 65, 1, 180], ['v_beamwidth_deg', 'Vert. beam (°)', 65, 1, 180],
+    ['front_back_db', 'Front/back (dB)', 30, 0, 60], ['downtilt_deg', 'Downtilt (°)', 0, -90, 90],
+  ];
+  const PATTERNS = { directional: 'One lobe', bidirectional: 'Two opposite lobes', omni: 'All azimuths' };
+  const makeAntenna = (src = {}) => ({
+    ...Object.fromEntries(ANTENNA.map(([k, , def, lo, hi]) => [k, typeof src[k] === 'number' && src[k] >= lo && src[k] <= hi ? src[k] : def])),
+    pattern: Object.hasOwn(PATTERNS, src.pattern) ? src.pattern : 'directional',
+  });
+  // Models: [typical gain (dBi), horizontal polarization? => [pattern, horiz. beam, vert. beam, max attenuation]].
+  // Indicative free-space values. A Yagi is narrower in the plane of its elements, so its
+  // beamwidths swap with the polarization.
+  const beam = (e, h, fb) => horiz => horiz ? ['directional', e, h, fb] : ['directional', h, e, fb];
+  const fixed = (...shape) => () => shape;
+  const ANTENNA_MODELS = {
+    'Dipole λ/2': [2, horiz => horiz ? ['bidirectional', 78, 180, 20] : ['omni', 180, 78, 20]],
+    'Vertical λ/4 (ground plane)': [2, fixed('omni', 180, 78, 20)],
+    'Short collinear vertical': [6, fixed('omni', 180, 30, 20)],
+    'Long collinear vertical': [9, fixed('omni', 180, 14, 20)],
+    'HB9CV (2 elements)': [6, beam(68, 120, 15)],
+    'Yagi 3 elements': [7.5, beam(62, 90, 18)],
+    'Yagi 5 elements': [9.5, beam(52, 68, 18)],
+    'Yagi 7 elements': [11.5, beam(45, 52, 20)],
+    'Yagi 10 elements': [13, beam(37, 41, 20)],
+    'Yagi 15 elements': [15, beam(30, 32, 22)],
+    'Log-periodic': [7, beam(65, 100, 20)],
+    'Patch': [8, fixed('directional', 70, 70, 20)],
+    'Sector panel 65°': [17, fixed('directional', 65, 8, 28)],
+    'Sector panel 120°': [15, fixed('directional', 120, 7, 25)],
+    'Dish 10°': [25, fixed('directional', 10, 10, 30)],
   };
   const RADIO_RANGES = {
     frequency_mhz: [20, 20000], epsilon: [1, 1000], sigma: [1e-6, 100], n0: [250, 400],
     time: [0.01, 99.99], location: [0.01, 99.99], situation: [0.01, 99.99],
-    rx_gain_dbi: [-100, 100], default_eirp_dbm: [-100, 200],
+    rx_gain_dbi: [-100, 100], default_eirp_dbm: [-100, 200], clutter_height_m: [0, 100],
   };
   const CLIMATES = ['equatorial', 'continental_subtropical', 'maritime_subtropical', 'desert',
     'continental_temperate', 'maritime_temperate_over_land', 'maritime_temperate_over_sea'];
@@ -75,6 +109,10 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
   state.sites ??= [];
   state.radio = sanitizeRadio(state.radio || {});
   state.view ??= { center: [46.6, 2.4], zoom: 6 };
+  state.sites.forEach(s => {
+    if (s.eirp_dbm !== undefined) { s.power_dbm ??= s.eirp_dbm; delete s.eirp_dbm; } // old name
+    if (s.antenna) s.antenna = makeAntenna(s.antenna);
+  });
   const save = () => { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch { /* stockage indisponible */ } };
 
   let info = { limits: { max_radius_km: 150, max_grid_side: 6001, max_radials: 7200 } };
@@ -99,7 +137,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     return {
       frequency_mhz: p.frequency_mhz, polarization: p.polarization, climate: p.climate, n0: p.n0,
       epsilon: p.epsilon, sigma: p.sigma, mdvar: +p.mdvar, time: p.time, location: p.location, situation: p.situation,
-      rx_gain_dbi: p.rx_gain_dbi,
+      rx_gain_dbi: p.rx_gain_dbi, clutter_height_m: p.clutter_height_m,
     };
   }
 
@@ -159,7 +197,43 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
 
   // ---------------------------------------------------------------- sites
   function siteIcon(s) {
-    return L.divIcon({ className: '', html: `<div class="site-icon${s.id === selectedSite ? ' sel' : ''}" style="background:${s.color}"></div>`, iconSize: [18, 18], iconAnchor: [9, 9] });
+    const a = s.antenna;
+    const w = a && (a.pattern === 'omni' ? 360 : a.h_beamwidth_deg);
+    const back = a?.pattern === 'bidirectional' ? ` 180deg, ${s.color} 0 ${180 + w}deg, transparent 0` : '';
+    const lobe = a ? `<div class="site-beam" style="background:conic-gradient(from ${a.azimuth_deg - w / 2}deg, ${s.color} ${w}deg, transparent 0${back})"></div>` : '';
+    return L.divIcon({ className: '', html: `${lobe}<div class="site-icon${s.id === selectedSite ? ' sel' : ''}" style="background:${s.color}"></div>`, iconSize: [18, 18], iconAnchor: [9, 9] });
+  }
+  // Recomputes the shape of antennas chosen by model (it depends on the polarization).
+  function applyAntennaModels() {
+    for (const s of state.sites) {
+      const m = ANTENNA_MODELS[s.antenna_model];
+      if (!m || !s.antenna) continue;
+      const [pattern, h_beamwidth_deg, v_beamwidth_deg, front_back_db] = m[1](state.radio.polarization === 'horizontal');
+      Object.assign(s.antenna, { pattern, h_beamwidth_deg, v_beamwidth_deg, front_back_db });
+      syncMarker(s);
+    }
+  }
+  // `s.power_dbm` is the power at the antenna input; without an antenna (0 dBi), it is the EIRP.
+  const eirp = s => s.power_dbm + (s.antenna?.gain_dbi ?? 0);
+  function txParams(s) {
+    const { gain_dbi, ...tx_antenna } = s.antenna || {};
+    return { eirp_dbm: eirp(s), tx_antenna: s.antenna ? tx_antenna : null };
+  }
+  function antennaFields(s) {
+    const a = s.antenna, opt = (v, label, sel) => `<option value="${esc(v)}"${sel ? ' selected' : ''}>${esc(label)}</option>`;
+    const model = a ? s.antenna_model || 'custom' : '';
+    const omni = a?.pattern === 'omni';
+    return `<label>Antenna</label>
+          <select data-f="antenna_model" aria-label="Antenna">${opt('', 'Isotropic (0 dBi)', model === '')}${Object.entries(ANTENNA_MODELS).map(([k, [g]]) =>
+            opt(k, `${k} · ~${fmt(g, g % 1 ? 1 : 0)} dBi`, model === k)).join('')}${opt('custom', 'Custom', model === 'custom')}</select>
+          ${a ? `<div class="card-fields">
+            <div><label>Pattern</label><select data-f="pattern" aria-label="Pattern">${Object.entries(PATTERNS).map(([k, l]) => opt(k, l, a.pattern === k)).join('')}</select></div>
+            ${ANTENNA.filter(([k]) => !omni || (k !== 'azimuth_deg' && k !== 'h_beamwidth_deg')).map(([k, l, , lo, hi]) => {
+              const label = k === 'front_back_db' && a.pattern !== 'directional' ? 'Max atten. (dB)' : l;
+              return `<div><label>${label}</label><input type="number" data-f="${k}" aria-label="${label}" value="${a[k]}" min="${lo}" max="${hi}" step="any"></div>`;
+            }).join('')}
+          </div>
+          <p class="hint"><b>Max EIRP: ${fmt(eirp(s))} dBm</b> (power + gain; deduct cable losses from the power). Typical values, to adjust with the antenna datasheet.</p>` : ''}`;
   }
   function syncMarker(s) {
     let m = markers.get(s.id);
@@ -180,7 +254,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
   }
   function addSite(p, extra = {}) {
     const n = state.sites.length;
-    const s = { id: uid(), name: `Site ${n + 1}`, lat: p.lat, lon: p.lon, height_m: 20, eirp_dbm: state.radio.default_eirp_dbm, color: SITE_COLORS[n % SITE_COLORS.length], ...extra };
+    const s = { id: uid(), name: `Site ${n + 1}`, lat: p.lat, lon: p.lon, height_m: 20, power_dbm: state.radio.default_eirp_dbm, color: SITE_COLORS[n % SITE_COLORS.length], ...extra };
     state.sites.push(s);
     save(); selectSite(s.id);
     toast(`${s.name} added.`, 'ok');
@@ -211,9 +285,10 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
           <div class="mono muted">${s.lat.toFixed(5)}, ${s.lon.toFixed(5)}</div>
           <div class="card-fields">
             <div><label>Height (m)</label><input type="number" data-f="height_m" value="${s.height_m}" min="0.5" max="3000" step="0.5"></div>
-            <div><label>EIRP (dBm)</label><input type="number" data-f="eirp_dbm" value="${s.eirp_dbm}" step="0.1"></div>
+            <div><label>Power (dBm)</label><input type="number" data-f="power_dbm" value="${s.power_dbm}" step="0.1"></div>
             <div><label>Colour</label><input type="color" data-f="color" value="${s.color}"></div>
           </div>
+          ${antennaFields(s)}
           <div class="card-actions small">
             <button data-a="center">Centre</button><button data-a="link">Link</button>
             <button data-a="coverage">Coverage</button><button data-a="delete" class="danger">Delete</button>
@@ -233,15 +308,28 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     if (!li || !f) return;
     const s = state.sites.find(x => x.id === li.dataset.id);
     let v = e.target.value;
-    if (f === 'height_m' || f === 'eirp_dbm') { v = parseFloat(v); if (!isFinite(v)) return; }
-    s[f] = v;
+    if (f === 'height_m' || f === 'power_dbm') { v = parseFloat(v); if (!isFinite(v)) return; }
+    const ant = ANTENNA.find(a => a[0] === f);
+    if (f === 'antenna_model') {
+      s.antenna = v ? s.antenna || makeAntenna() : null;
+      s.antenna_model = Object.hasOwn(ANTENNA_MODELS, v) ? v : null;
+      if (s.antenna_model) s.antenna.gain_dbi = ANTENNA_MODELS[v][0];
+      applyAntennaModels();
+    } else if (f === 'pattern') { s.antenna.pattern = v; s.antenna_model = null; }
+    else if (ant) {
+      v = parseFloat(v);
+      if (v >= ant[3] && v <= ant[4]) {
+        s.antenna[f] = v;
+        if (!['azimuth_deg', 'downtilt_deg', 'gain_dbi'].includes(f)) s.antenna_model = null; // shape changed
+      } else toast(`${ant[1]}: between ${ant[3]} and ${ant[4]}.`, 'error');
+    } else s[f] = v;
     save(); syncMarker(s); renderSites();
   });
   $('#site-list').addEventListener('click', e => {
     const li = e.target.closest('li[data-id]');
     if (!li) return;
     const id = li.dataset.id, a = e.target.dataset.a, s = state.sites.find(x => x.id === id);
-    if (!a) { if (selectedSite !== id && e.target.tagName !== 'INPUT') selectSite(id); return; }
+    if (!a) { if (selectedSite !== id && !['INPUT', 'SELECT', 'OPTION'].includes(e.target.tagName)) selectSite(id); return; }
     if (a === 'center') map.setView([s.lat, s.lon], Math.max(map.getZoom(), 12));
     if (a === 'delete') deleteSite(id);
     if (a === 'link') { $('#link-tx').value = id; showTab('link'); }
@@ -267,12 +355,14 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
           skipped++;
           continue;
         }
-        const height = +s.height_m, eirp = +s.eirp_dbm;
+        const height = +s.height_m, power = +(s.power_dbm ?? s.eirp_dbm); // old name
         state.sites.push({
           id: uid(), name: String(s.name || `Site ${state.sites.length + 1}`), lat, lon,
           height_m: Number.isFinite(height) ? Math.min(3000, Math.max(0.5, height)) : 20,
-          eirp_dbm: Number.isFinite(eirp) ? Math.min(200, Math.max(-100, eirp)) : state.radio.default_eirp_dbm,
+          power_dbm: Number.isFinite(power) ? Math.min(200, Math.max(-100, power)) : state.radio.default_eirp_dbm,
           color: /^#[0-9a-f]{6}$/i.test(s.color) ? s.color : SITE_COLORS[state.sites.length % SITE_COLORS.length],
+          antenna: s.antenna ? makeAntenna(s.antenna) : null,
+          antenna_model: Object.hasOwn(ANTENNA_MODELS, s.antenna_model) ? s.antenna_model : null,
         });
         n++;
       }
@@ -280,6 +370,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
         state.radio = sanitizeRadio(j.radio);
         loadRadioForm();
       }
+      applyAntennaModels();
       save(); state.sites.forEach(syncMarker); renderSites();
       toast(`${n} site(s) imported.${skipped ? ` ${skipped} skipped (invalid coordinates).` : ''}`, skipped ? '' : 'ok');
       if (n) map.fitBounds(L.latLngBounds(state.sites.map(s => [s.lat, s.lon])).pad(0.2));
@@ -319,7 +410,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
       rx = rxPoint;
     }
     const hr = num($('#link-rx-h'));
-    const body = { ...radioParams(), tx: { lat: tx.lat, lon: tx.lon, height_m: tx.height_m }, rx: { ...rx, height_m: hr }, eirp_dbm: tx.eirp_dbm, include_profile: true };
+    const body = { ...radioParams(), tx: { lat: tx.lat, lon: tx.lon, height_m: tx.height_m }, rx: { ...rx, height_m: hr }, ...txParams(tx), include_profile: true };
     const btn = $('#btn-link');
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span> Computing…';
@@ -327,7 +418,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
       const j = await (await api('/v1/p2p', { method: 'POST', body: JSON.stringify(body) })).json();
       linkLine?.remove();
       linkLine = L.polyline(greatCircle(tx, rx, 64), { color: tx.color, weight: 3, opacity: 0.85, dashArray: '6 4' }).addTo(map);
-      profile = { elev: j.profile.elevations_m, step: j.profile.step_m, ht: tx.height_m, hr, f: state.radio.frequency_mhz, tx, rx, gamma_e: j.intermediate?.gamma_e };
+      profile = { elev: j.profile.elevations_m, top: j.profile.obstacles_m, step: j.profile.step_m, ht: tx.height_m, hr, f: body.frequency_mhz, clutter: body.clutter_height_m, tx, rx, gamma_e: j.intermediate?.gamma_e };
       const clr = fresnelClearance(profile);
       renderLinkResult(j, tx, clr);
       openProfile();
@@ -344,7 +435,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     const [gLabel, gCls] = GEOM[j.path_geometry] || [j.path_geometry, ''];
     const fCls = clr.min >= 0.6 ? 'ok' : clr.min >= 0 ? 'warn' : 'bad';
     const head = j.rx_power_dbm != null
-      ? `<div class="muted">Received power</div><div class="v">${fmt(j.rx_power_dbm)} dBm</div><div class="muted">EIRP ${fmt(tx.eirp_dbm)} dBm · RX gain ${fmt(state.radio.rx_gain_dbi)} dBi</div>`
+      ? `<div class="muted">Received power</div><div class="v">${fmt(j.rx_power_dbm)} dBm</div><div class="muted">Max EIRP ${fmt(eirp(tx))} dBm · RX gain ${fmt(state.radio.rx_gain_dbi)} dBi</div>`
       : `<div class="muted">Path loss</div><div class="v">${fmt(j.path_loss_db)} dB</div>`;
     $('#link-result').innerHTML = `
       <div class="result">
@@ -355,6 +446,8 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
           <tr><td>ITM path loss</td><td>${fmt(j.path_loss_db)} dB</td></tr>
           <tr><td>Free space</td><td>${fmt(j.free_space_loss_db)} dB</td></tr>
           <tr><td>Excess loss</td><td>${fmt(j.excess_loss_db)} dB</td></tr>
+          <tr><td>Departure angle</td><td>${fmt(j.departure_angle_deg)}°</td></tr>
+          ${j.tx_antenna_attenuation_db != null ? `<tr><td>TX antenna attenuation</td><td>${fmt(j.tx_antenna_attenuation_db)} dB</td></tr>` : ''}
           <tr><td>Field strength</td><td>${fmt(j.field_strength_dbuvm)} dBµV/m</td></tr>
           <tr><td>Path geometry</td><td><span class="badge ${gCls}">${gLabel}</span></td></tr>
           <tr><td>Min. Fresnel clearance</td><td><span class="badge ${fCls}">${clr.min < 0 ? 'Obstructed' : fmt(clr.min * 100, 0) + ' % F1'}</span></td></tr>
@@ -385,15 +478,17 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     const n = p.elev.length - 1, D = n * p.step, lambda = 299.792458 / p.f;
     const z0 = p.elev[0] + p.ht, z1 = p.elev[n] + p.hr;
     const re = p.gamma_e > 0 ? 1 / p.gamma_e : RE_EFF_DEFAULT;
-    const xs = [], ter = [], los = [], r1 = [];
+    const xs = [], ground = [], ter = [], los = [], r1 = [];
     for (let i = 0; i <= n; i++) {
       const x = i * p.step;
       xs.push(x);
-      ter.push(p.elev[i] + x * (D - x) / (2 * re));
+      const bulge = x * (D - x) / (2 * re);
+      ground.push(p.elev[i] + bulge);
+      ter.push(p.top[i] + bulge);
       los.push(z0 + (z1 - z0) * x / D);
       r1.push(Math.sqrt(lambda * x * (D - x) / D));
     }
-    return { xs, ter, los, r1, D, n };
+    return { xs, ground, ter, los, r1, D, n };
   }
   function fresnelClearance(p) {
     const s = profileSeries(p);
@@ -434,7 +529,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     const pad = { l: 52, r: 14, t: 10, b: 26 };
     let ymin = Infinity, ymax = -Infinity;
     for (let i = 0; i <= s.n; i++) {
-      ymin = Math.min(ymin, s.ter[i], s.los[i] - s.r1[i]);
+      ymin = Math.min(ymin, s.ground[i], s.los[i] - s.r1[i]);
       ymax = Math.max(ymax, s.ter[i], s.los[i] + s.r1[i]);
     }
     const span = Math.max(ymax - ymin, 10);
@@ -459,11 +554,13 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     for (let i = s.n; i >= 0; i--) ctx.lineTo(X(s.xs[i]), Y(s.los[i] - s.r1[i]));
     ctx.closePath(); ctx.fillStyle = 'rgba(37,99,235,.10)'; ctx.fill();
     ctx.strokeStyle = 'rgba(37,99,235,.45)'; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]);
-    // terrain
-    ctx.beginPath(); ctx.moveTo(X(0), H - pad.b);
-    for (let i = 0; i <= s.n; i++) ctx.lineTo(X(s.xs[i]), Y(s.ter[i]));
-    ctx.lineTo(X(s.D), H - pad.b); ctx.closePath();
-    ctx.fillStyle = '#c8b99a'; ctx.fill(); ctx.strokeStyle = '#8a7650'; ctx.stroke();
+    // clutter (green), then the terrain over it
+    for (const [ys, fill, line] of [...(profile.clutter ? [[s.ter, '#a9c99a', '#5b8a50']] : []), [s.ground, '#c8b99a', '#8a7650']]) {
+      ctx.beginPath(); ctx.moveTo(X(0), H - pad.b);
+      for (let i = 0; i <= s.n; i++) ctx.lineTo(X(s.xs[i]), Y(ys[i]));
+      ctx.lineTo(X(s.D), H - pad.b); ctx.closePath();
+      ctx.fillStyle = fill; ctx.fill(); ctx.strokeStyle = line; ctx.stroke();
+    }
     // obstructions (terrain dans 60 % de F1)
     ctx.fillStyle = 'rgba(220,38,38,.75)';
     for (let i = 1; i < s.n; i++) {
@@ -582,14 +679,46 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     });
   }
 
+  // Georeferenced PNG export: rows linear in latitude (EPSG:4326), without the Web Mercator
+  // reprojection used only for the Leaflet display.
+  function exportCoveragePng(ly) {
+    const { width: W, height: H, data, bounds: b } = ly;
+    const tooLarge = () => toast('PNG: grid too large for this browser. Use GeoTIFF or a preview grid.', 'error');
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d');
+    if (!ctx) { tooLarge(); return; }
+    const img = ctx.createImageData(W, H), px = img.data, span = ly.strong - ly.weak;
+    for (let i = 0; i < W * H; i++) {
+      const t = (data[i] - ly.weak) / span, o = i * 4;
+      if (!(t >= 0)) continue; // NaN or below the threshold: transparent
+      const k = (t >= 1 ? 255 : (t * 255) | 0) * 3;
+      px[o] = LUT[k]; px[o + 1] = LUT[k + 1]; px[o + 2] = LUT[k + 2]; px[o + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    const base = `coverage_${ly.site}_${ly.quantity}`;
+    const dx = (b.east - b.west) / W, dy = (b.north - b.south) / H;
+    // World file: pixel size, then the centre of pixel (0,0), north-west corner.
+    const pgw = [dx, 0, 0, -dy, b.west + dx / 2, b.north - dy / 2].join('\n') + '\n';
+    cv.toBlob(bl => {
+      if (!bl) { tooLarge(); return; }
+      download(bl, `${base}.png`);
+      download(new Blob([pgw], { type: 'text/plain' }), `${base}.pgw`);
+    });
+  }
+
   async function computeCoverage() {
     const site = state.sites.find(s => s.id === $('#cov-site').value);
     if (!site) return;
     const output = $('#cov-output').value, q = QUANTITIES[output];
     const body = {
       ...radioParams(), tx: { lat: site.lat, lon: site.lon, height_m: site.height_m }, rx_height_m: num($('#cov-rx-h')),
-      radius_km: num($('#cov-radius')), downsample: +$('#cov-ds').value, interp: $('#cov-interp').value, fast: +$('#cov-fast').value, output, eirp_dbm: site.eirp_dbm, format: 'f32',
+      radius_km: num($('#cov-radius')), downsample: +$('#cov-ds').value, interp: $('#cov-interp').value, fast: +$('#cov-fast').value, output, ...txParams(site), format: 'f32',
     };
+    // ITM leaves its domain (horizon > 200 mrad) when an antenna is buried too deep: 18 m at the 93 m step.
+    const maxBuried = 18 * body.downsample;
+    const buried = body.clutter_height_m - Math.min(site.height_m, body.rx_height_m);
+    if (buried > maxBuried) toast(`Clutter ${fmt(buried, 0)} m above an antenna: outside ITM's domain, unreliable result over land. Keep it under ${maxBuried} m.`, 'error');
     covAbort = new AbortController();
     const btn = $('#btn-coverage'), t0 = performance.now();
     btn.disabled = true;
@@ -611,7 +740,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
       let min = Infinity, max = -Infinity;
       for (const v of data) if (v === v) { if (v < min) min = v; if (v > max) max = v; }
       const ly = {
-        id: uid(), name: `${site.name} · ${fmt(state.radio.frequency_mhz, 1)} MHz · ${body.radius_km} km${body.downsample > 1 ? ' · preview ×' + body.downsample : ''}`, site: site.name, color: site.color,
+        id: uid(), name: `${site.name} · ${fmt(state.radio.frequency_mhz, 1)} MHz · ${body.radius_km} km${site.antenna && output !== 'path_loss' ? ` · ${site.antenna_model || 'custom antenna'}${site.antenna.pattern === 'omni' ? '' : ` · az. ${fmt(site.antenna.azimuth_deg, 0)}°`}` : ''}${body.clutter_height_m ? ` · clutter ${body.clutter_height_m} m` : ''}${body.downsample > 1 ? ' · preview ×' + body.downsample : ''}`, site: site.name, color: site.color,
         req: body, quantity: output, unit: q.unit, bounds: { west, south, east, north }, width: W, height: H, data,
         weak: q.weak, strong: q.strong, opacity: 0.7, visible: true, min, max, stats, secs: (performance.now() - t0) / 1000,
       };
@@ -648,7 +777,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
         </div>
         <div class="hint">Values ${fmt(ly.min, 1)} to ${fmt(ly.max, 1)} ${ly.unit} · ${ly.width}×${ly.height} px · ${fmt(ly.secs, 1)} s</div>
         <div class="card-actions small">
-          <button data-a="zoom">Zoom</button><button data-a="geotiff">GeoTIFF</button><button data-a="png" title="Displayed rendering (Web Mercator)">PNG</button>
+          <button data-a="zoom">Zoom</button><button data-a="geotiff">GeoTIFF</button><button data-a="png" title="EPSG:4326 PNG + .pgw world file">PNG</button>
           <button data-a="delete" class="danger">Delete</button>
         </div>
       </li>`).join('');
@@ -683,7 +812,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
       layers.splice(layers.indexOf(ly), 1);
       renderLayers();
     }
-    if (a === 'png') ly.canvas.toBlob(bl => download(bl, `coverage_${ly.site}_${ly.quantity}.png`));
+    if (a === 'png') exportCoveragePng(ly);
     if (a === 'geotiff') {
       e.target.disabled = true;
       e.target.innerHTML = '<span class="spinner" style="border-color:#ccc;border-top-color:#2563eb"></span>';
@@ -737,9 +866,10 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
   // ---------------------------------------------------------------- paramètres radio
   const RF = { '#p-freq': 'frequency_mhz', '#p-pol': 'polarization', '#p-climate': 'climate', '#p-eps': 'epsilon', '#p-sigma': 'sigma',
     '#p-n0': 'n0', '#p-mdvar': 'mdvar', '#p-time': 'time', '#p-location': 'location', '#p-situation': 'situation',
-    '#p-rxgain': 'rx_gain_dbi', '#p-eirp': 'default_eirp_dbm' };
+    '#p-rxgain': 'rx_gain_dbi', '#p-eirp': 'default_eirp_dbm', '#p-clutter': 'clutter_height_m' };
   $('#band-preset').innerHTML = '<option value="">— Choose —</option>' + BANDS.map((b, i) => `<option value="${i}">${b[0]}</option>`).join('');
   function loadRadioForm() {
+    applyAntennaModels(); save(); renderSites();
     for (const [sel, k] of Object.entries(RF)) $(sel).value = state.radio[k];
     const g = `${state.radio.epsilon},${state.radio.sigma}`;
     $('#ground-preset').value = [...$('#ground-preset').options].some(o => o.value === g) ? g : 'custom';
@@ -756,7 +886,7 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
         v = Math.min(hi, Math.max(lo, v));
       }
       state.radio[k] = v;
-      save(); loadRadioForm();
+      loadRadioForm();
     });
   }
   $('#band-preset').addEventListener('change', e => {
@@ -764,15 +894,15 @@ import { importTile, cacheInfo, clearCache } from './tiles.js';
     if (!b) return;
     state.radio.frequency_mhz = b[1];
     state.radio.polarization = b[2] || 'vertical';
-    save(); loadRadioForm();
+    loadRadioForm();
   });
   $('#ground-preset').addEventListener('change', e => {
     if (e.target.value === 'custom') return;
     const [eps, sig] = e.target.value.split(',').map(Number);
     state.radio.epsilon = eps; state.radio.sigma = sig;
-    save(); loadRadioForm();
+    loadRadioForm();
   });
-  $('#btn-reset-radio').addEventListener('click', () => { state.radio = { ...DEFAULT_RADIO }; save(); loadRadioForm(); });
+  $('#btn-reset-radio').addEventListener('click', () => { state.radio = { ...DEFAULT_RADIO }; loadRadioForm(); });
 
   // ---------------------------------------------------------------- démarrage
   loadRadioForm();

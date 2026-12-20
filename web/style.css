@@ -61,7 +61,7 @@ summary { cursor: pointer; color: var(--accent); font-size: 13px; }
 .card-head input.name { border: 0; padding: 2px 0; font-weight: 600; flex: 1; min-width: 0; }
 .card-head input.name:focus { outline: none; border-bottom: 1px solid var(--accent); border-radius: 0; }
 .swatch { width: 12px; height: 12px; border-radius: 50%; flex: none; border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.25); }
-.card-fields { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 6px; }
+.card-fields { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 6px; align-items: end; }
 .card-fields label { margin-top: 6px; }
 .card-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 
@@ -99,7 +99,8 @@ summary { cursor: pointer; color: var(--accent); font-size: 13px; }
 .spinner { width: 14px; height: 14px; border: 2px solid rgba(255,255,255,.5); border-top-color: #fff; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-.site-icon { width: 18px; height: 18px; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+.site-icon { position: relative; width: 18px; height: 18px; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+.site-beam { position: absolute; left: -26px; top: -26px; width: 70px; height: 70px; border-radius: 50%; opacity: .45; pointer-events: none; }
 .site-icon.sel { outline: 3px solid rgba(37,99,235,.5); }
 .rx-icon { width: 12px; height: 12px; background: #fff; border: 3px solid var(--danger); border-radius: 2px; transform: rotate(45deg); }
 .leaflet-container.picking { cursor: crosshair; }

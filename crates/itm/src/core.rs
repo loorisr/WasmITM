@@ -73,6 +73,38 @@ pub fn free_space_loss(d_m: f64, f_mhz: f64) -> f64 {
     32.45 + 20.0 * f_mhz.log10() + 20.0 * (d_m / 1000.0).log10()
 }
 
+/// Valeurs qui ne dépendent que de la fréquence et du sol, calculées une fois par carte.
+#[derive(Debug, Clone, Copy)]
+pub struct RadioConsts {
+    pub f_mhz: f64,
+    pub z_g: Complex,
+    z_g_norm: f64,
+    /// f^(1/3) et f^(-1/3)
+    f_cbrt: f64,
+    f_inv_cbrt: f64,
+    ln_f: f64,
+    fs_base: f64,
+}
+
+impl RadioConsts {
+    pub fn new(f_mhz: f64, z_g: Complex) -> Self {
+        Self {
+            f_mhz,
+            z_g,
+            z_g_norm: z_g.norm(),
+            f_cbrt: f_mhz.powf(THIRD),
+            f_inv_cbrt: f_mhz.powf(-THIRD),
+            ln_f: f_mhz.ln(),
+            fs_base: 32.45 + 20.0 * f_mhz.log10(),
+        }
+    }
+
+    /// Comme [`free_space_loss`].
+    pub fn free_space_loss(&self, d_m: f64) -> f64 {
+        self.fs_base + 20.0 * (d_m / 1000.0).log10()
+    }
+}
+
 pub struct QuickPflOut {
     pub theta_hzn: [f64; 2],
     pub d_hzn_m: [f64; 2],
@@ -81,6 +113,8 @@ pub struct QuickPflOut {
     pub d_m: f64,
     /// Distances d'horizon brutes issues du profil (avant ajustements de QuickPfl)
     pub terrain_d_hzn_m: [f64; 2],
+    /// Angles d'horizon sur le profil réel (rad), vers l'autre antenne en vue directe
+    pub terrain_theta_hzn: [f64; 2],
 }
 
 /// Régression linéaire sur le profil entre `d_start` et `d_end` (`LinearLeastSquaresFit`).
@@ -344,7 +378,7 @@ pub(crate) fn quick_pfl_finish<F: Fn(f64, f64) -> (f64, f64)>(
     lls: F,
 ) -> QuickPflOut {
     let (mut theta, mut d_hzn) = horizons;
-    let terrain_d_hzn_m = d_hzn;
+    let (terrain_theta_hzn, terrain_d_hzn_m) = horizons;
     let mut h_e = [0.0; 2];
 
     if d_hzn[0] + d_hzn[1] > 1.5 * d {
@@ -382,6 +416,7 @@ pub(crate) fn quick_pfl_finish<F: Fn(f64, f64) -> (f64, f64)>(
         delta_h_m: delta_h,
         d_m: d,
         terrain_d_hzn_m,
+        terrain_theta_hzn,
     }
 }
 
@@ -433,72 +468,87 @@ fn height_function(x_km: f64, k: f64) -> f64 {
     }
 }
 
-fn smooth_earth_diffraction(
-    d: f64,
-    f_mhz: f64,
+/// Perte par diffraction (`DiffractionLoss`, `SmoothEarthDiffraction`) d'un trajet, évaluée à
+/// deux distances par [`longley_rice`] : les termes indépendants de la distance ne sont
+/// calculés qu'une fois.
+struct Diffraction<'a> {
+    rc: &'a RadioConsts,
     a_e: f64,
-    theta_los: f64,
     d_hzn: [f64; 2],
-    h_e: [f64; 2],
-    z_g: Complex,
-) -> f64 {
-    let theta_nlos = d / a_e - theta_los;
-    let d_ml = d_hzn[0] + d_hzn[1];
-    let a = [
-        (d - d_ml) / (d / a_e - theta_los),
-        0.5 * d_hzn[0].powi(2) / h_e[0],
-        0.5 * d_hzn[1].powi(2) / h_e[1],
-    ];
-    let d_km = [
-        (a[0] * theta_nlos) / 1000.0,
-        d_hzn[0] / 1000.0,
-        d_hzn[1] / 1000.0,
-    ];
-    let mut c0 = [0.0; 3];
-    let mut k = [0.0; 3];
-    let mut b0 = [0.0; 3];
-    let zabs = z_g.norm();
-    for i in 0..3 {
-        c0[i] = ((4.0 / 3.0) * A_0_M / a[i]).powf(THIRD);
-        k[i] = 0.017778 * c0[i] * f_mhz.powf(-THIRD) / zabs;
-        b0[i] = 1.607 - k[i];
-    }
-    let f3 = f_mhz.powf(THIRD);
-    let x1 = b0[1] * c0[1].powi(2) * f3 * d_km[1];
-    let x2 = b0[2] * c0[2].powi(2) * f3 * d_km[2];
-    let x0 = b0[0] * c0[0].powi(2) * f3 * d_km[0] + x1 + x2;
-    let f1 = height_function(x1, k[1]);
-    let f2 = height_function(x2, k[2]);
-    let g = 0.05751 * x0 - 10.0 * x0.log10();
-    g - f1 - f2 - 20.0
+    theta_los: f64,
+    delta_h: f64,
+    d_ml: f64,
+    x1: f64,
+    x2: f64,
+    f1: f64,
+    f2: f64,
+    a_fo: f64,
+    term1: f64,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn diffraction_loss(
-    d: f64,
-    d_hzn: [f64; 2],
-    h_e: [f64; 2],
-    z_g: Complex,
-    a_e: f64,
-    delta_h: f64,
-    h: [f64; 2],
-    theta_los: f64,
-    d_sml: f64,
-    f_mhz: f64,
-) -> f64 {
-    let a_k = knife_edge_diffraction(d, f_mhz, a_e, theta_los, d_hzn);
-    let a_se = smooth_earth_diffraction(d, f_mhz, a_e, theta_los, d_hzn, h_e, z_g);
-    let sig = sigma_h(terrain_roughness(d_sml, delta_h));
-    let a_fo = (5.0 * (1.0 + 1e-5 * h[0] * h[1] * f_mhz * sig).log10()).min(15.0);
-    let delta_h_d = terrain_roughness(d, delta_h);
-    let mut q = h[0] * h[1];
-    let qk = h_e[0] * h_e[1] - q;
-    q += 10.0; // mode P2P
-    let term1 = (1.0 + qk / q).sqrt();
-    let d_ml = d_hzn[0] + d_hzn[1];
-    let q = (term1 + (-theta_los * a_e + d_ml) / d) * (delta_h_d * f_mhz / 47.7).min(6283.2);
-    let w = 25.1 / (25.1 + q.sqrt());
-    w * a_se + (1.0 - w) * a_k + a_fo
+impl<'a> Diffraction<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        rc: &'a RadioConsts,
+        d_hzn: [f64; 2],
+        h_e: [f64; 2],
+        a_e: f64,
+        delta_h: f64,
+        h: [f64; 2],
+        theta_los: f64,
+        d_sml: f64,
+    ) -> Self {
+        let end = |i: usize| {
+            let (c0, k, b0) = Self::curvature(rc, 0.5 * d_hzn[i].powi(2) / h_e[i]);
+            let x = b0 * c0.powi(2) * rc.f_cbrt * (d_hzn[i] / 1000.0);
+            (x, height_function(x, k))
+        };
+        let ((x1, f1), (x2, f2)) = (end(0), end(1));
+        let sig = sigma_h(terrain_roughness(d_sml, delta_h));
+        let q = h[0] * h[1];
+        let qk = h_e[0] * h_e[1] - q;
+        Self {
+            rc,
+            a_e,
+            d_hzn,
+            theta_los,
+            delta_h,
+            d_ml: d_hzn[0] + d_hzn[1],
+            x1,
+            x2,
+            f1,
+            f2,
+            a_fo: (5.0 * (1.0 + 1e-5 * h[0] * h[1] * rc.f_mhz * sig).log10()).min(15.0),
+            // + 10 : mode P2P
+            term1: (1.0 + qk / (q + 10.0)).sqrt(),
+        }
+    }
+
+    /// (C0, K, B0) pour un rayon de courbure `a`.
+    #[inline]
+    fn curvature(rc: &RadioConsts, a: f64) -> (f64, f64, f64) {
+        let c0 = ((4.0 / 3.0) * A_0_M / a).powf(THIRD);
+        let k = 0.017778 * c0 * rc.f_inv_cbrt / rc.z_g_norm;
+        (c0, k, 1.607 - k)
+    }
+
+    fn loss(&self, d: f64) -> f64 {
+        let f_mhz = self.rc.f_mhz;
+        let a_k = knife_edge_diffraction(d, f_mhz, self.a_e, self.theta_los, self.d_hzn);
+
+        let theta_nlos = d / self.a_e - self.theta_los;
+        let a = (d - self.d_ml) / theta_nlos;
+        let (c0, _, b0) = Self::curvature(self.rc, a);
+        let x0 = b0 * c0.powi(2) * self.rc.f_cbrt * ((a * theta_nlos) / 1000.0) + self.x1 + self.x2;
+        let g = 0.05751 * x0 - 10.0 * x0.log10();
+        let a_se = g - self.f1 - self.f2 - 20.0;
+
+        let delta_h_d = terrain_roughness(d, self.delta_h);
+        let q = (self.term1 + (-self.theta_los * self.a_e + self.d_ml) / d)
+            * (delta_h_d * f_mhz / 47.7).min(6283.2);
+        let w = 25.1 / (25.1 + q.sqrt());
+        w * a_se + (1.0 - w) * a_k + self.a_fo
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -629,8 +679,7 @@ fn troposcatter_loss(
 #[allow(clippy::too_many_arguments)]
 pub fn longley_rice(
     theta_hzn: [f64; 2],
-    f_mhz: f64,
-    z_g: Complex,
+    rc: &RadioConsts,
     d_hzn: [f64; 2],
     h_e: [f64; 2],
     gamma_e: f64,
@@ -640,6 +689,7 @@ pub fn longley_rice(
     d: f64,
     w: &mut Warnings,
 ) -> Result<(f64, PropMode), ItmError> {
+    let (f_mhz, z_g) = (rc.f_mhz, rc.z_g);
     let a_e = 1.0 / gamma_e;
     let d_hzn_s = [(2.0 * h_e[0] * a_e).sqrt(), (2.0 * h_e[1] * a_e).sqrt()];
     let d_sml = d_hzn_s[0] + d_hzn_s[1];
@@ -683,12 +733,9 @@ pub fn longley_rice(
     let scale = (a_e.powi(2) / f_mhz).powf(THIRD);
     let d3 = d_sml.max(d_ml + 5.0 * scale);
     let d4 = d3 + 10.0 * scale;
-    let a3 = diffraction_loss(
-        d3, d_hzn, h_e, z_g, a_e, delta_h, h, theta_los, d_sml, f_mhz,
-    );
-    let a4 = diffraction_loss(
-        d4, d_hzn, h_e, z_g, a_e, delta_h, h, theta_los, d_sml, f_mhz,
-    );
+    let diffraction = Diffraction::new(rc, d_hzn, h_e, a_e, delta_h, h, theta_los, d_sml);
+    let a3 = diffraction.loss(d3);
+    let a4 = diffraction.loss(d4);
     let m_d = (a4 - a3) / (d4 - d3);
     let a_d0 = a3 - m_d * d3;
 
@@ -748,6 +795,11 @@ pub fn longley_rice(
         let a_o = a_sml - k1 * d_sml - k2 * d_sml.ln();
         a_ref = a_o + k1 * d + k2 * d.ln();
         mode = PropMode::LineOfSight;
+    } else if d <= (d_ml + 1.088 * scale * rc.ln_f).min(10e6) {
+        // En deçà de la distance minimale de la diffusion troposphérique (`d_x` ci-dessous) :
+        // inutile de la calculer.
+        a_ref = m_d * d + a_d0;
+        mode = PropMode::Diffraction;
     } else {
         let d5 = d_ml + 200e3;
         let d6 = d_ml + 400e3;
@@ -762,7 +814,7 @@ pub fn longley_rice(
         if a5 < 1000.0 {
             m_s = (a6 - a5) / 200e3;
             d_x = d_sml
-                .max(d_ml + 1.088 * scale * f_mhz.ln())
+                .max(d_ml + 1.088 * scale * rc.ln_f)
                 .max((a5 - a_d0 - m_s * d5) / (m_d - m_s));
             a_s0 = (m_d - m_s) * d_x + a_d0;
         } else {

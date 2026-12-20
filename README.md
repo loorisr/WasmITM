@@ -6,15 +6,18 @@ Radio propagation with **ITM (Longley-Rice) v1.3** on the **Copernicus GLO-90** 
 entirely in the browser (WebAssembly) with no server: a static site hosted on GitHub Pages.
 
 WasmITM is the browser port of [RustITM](https://github.com/loorisr/RustITM) (from commit
-`c3e7496`):
-- the ITM model (`crates/itm`) is copied unchanged;
+`4f73838`):
+- the ITM model (`crates/itm`) is the same, with English messages and one more output (`gamma_e`);
 - the computation part of the RustITM server (DEM, profiles, coverage, fast mode) is adapted in `crates/itm-wasm`;
 - the web UI is the same, translated into English.
 
 What it offers:
 - point-to-point links with a terrain profile;
 - coverage maps on the native GLO-90 grid, in exact or fast mode (`fast`);
-- GeoTIFF and PNG export, plus site import and export.
+- directional transmit antennas (dipole, verticals, Yagis, panels, dish or custom) and uniform ground clutter;
+- GeoTIFF and PNG export (EPSG:4326, the PNG comes with a `.pgw` world file), plus site import and export.
+
+It needs a browser with WebAssembly SIMD (Chrome 91, Firefox 89, Safari 16.4 or later).
 
 ## How it works
 
@@ -43,6 +46,8 @@ pkg/                    wasm module built by build.sh (crates/itm-wasm)
   - Requests are validated as in the server, and the JSON responses are the same.
   - Coverage `format` is `f32` or `geotiff`; `png` and `json` are not available.
   - The result does not depend on the number of workers: it is bit-identical.
+  - `clutter_height_m` (0–100 m) raises the terrain between the antennas, except at their foot and on water. Links with clutter always use the 3″ step of the coverage grid. GLO-90 already includes part of the buildings and trees, so use it for what the DEM misses, and keep it less than about 18 m above the lower antenna: beyond that, ITM leaves its domain.
+  - `tx_antenna` (`azimuth_deg`, `pattern`, `h_beamwidth_deg`, `v_beamwidth_deg`, `front_back_db`, `downtilt_deg`) applies a 3GPP TR 38.901 pattern to received power and field strength, never to `path_loss`. `eirp_dbm` is then the EIRP on the main axis; the UI computes it as power + antenna gain. The fields are described in the RustITM README.
 - **Coverage grid limitations**
   - The longitude step is the GLO-90 step at the transmitter latitude (the latitude step is always 3″). A coverage that crosses 50°, 60°, 70°, 80° or 85° keeps that step on both sides, so it is not strictly on the native GLO-90 grid beyond the boundary.
   - The number of radials is capped at `max_radials` (7200). Above about 105 km at mid-latitudes, the angular spacing at the rim exceeds one pixel, so `nearest` mode can show sectors at the edge.
@@ -55,7 +60,7 @@ Benchmark case: a 100 km coverage around 46.0° N 6.0° E. Settings and grid:
 - the same OpenTopography tiles on both sides.
 
 **Accuracy against the `itm-server` (RustITM) output:**
-- **Coverage:** 15 of the 6.7 M pixels differ, by at most 1.5·10⁻⁵ dB (the last bit of an `f32`).
+- **Coverage:** 15 of the 6.7 M pixels differ in exact mode, by at most 1.5·10⁻⁵ dB (the last bit of an `f32`); 683 in fast mode, by at most 3·10⁻⁵ dB.
 - **Point-to-point:** values differ at about 10⁻¹³ relative.
 - **Cause:** the trigonometric functions of the WebAssembly runtime do not always round the last bit exactly like the native system library.
 
@@ -63,15 +68,16 @@ Benchmark case: a 100 km coverage around 46.0° N 6.0° E. Settings and grid:
 
 | Run | Exact | `fast: 50` |
 |---|---:|---:|
-| RustITM native, 1 thread | 12.4 s | 4.3 s |
-| WasmITM, 1 worker (Node) | 16.7 s | 7.3 s |
-| RustITM native, 20 threads | 0.76 s | 0.28 s |
-| WasmITM in Chromium, 20 workers (`?workers=20`) | 1.41 s | 0.90 s |
-| WasmITM in Chromium, 8 workers (default) | 2.49 s | 1.30 s |
+| RustITM native, 1 thread | 11.9 s | 2.2 s |
+| WasmITM, 1 worker (Node) | 15.7 s | 3.3 s |
+| RustITM native, 20 threads | 0.71 s | 0.15 s |
+| WasmITM in Chromium, 20 workers (`?workers=20`) | 1.26 s | 0.51 s |
+| WasmITM in Chromium, 8 workers (default) | 2.22 s | 0.63 s |
 
 Reading these numbers:
-- **Single thread.** WebAssembly is 1.35× slower than native in exact mode and 1.7× slower in fast mode.
-- **20 threads.** The gap widens, mostly in fast mode (3.2×). The ITM phase is then so short that the steps that do not run in parallel (plan, assembly, copies between workers, about 0.4 s in total) weigh more.
+- **Native rows.** They are the computation time reported by the server (`elapsed_ms`), without the HTTP transfer of the grid (27 MB, about 0.5 s more).
+- **Single thread.** WebAssembly is 1.3× slower than native in exact mode and 1.5× slower in fast mode.
+- **20 threads.** The gap widens, mostly in fast mode (3.4×). The ITM phase is then so short that the steps that do not run in parallel (plan, assembly, copies between workers, about 0.4 s in total) weigh more.
 - **Browser rows.** They are measured after a warm-up run, so workers are started and the tiles are already in the cache.
 - **First run on a page.** It also loads the tiles into each worker, which adds 0.5 to 1.5 s. It also downloads them if they are not cached yet: about 50 MB for 8 tiles.
 
