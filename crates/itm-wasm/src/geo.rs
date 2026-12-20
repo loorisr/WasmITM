@@ -155,10 +155,11 @@ pub fn path_tiles(a: LatLon, b: LatLon) -> Vec<TileKey> {
 
 /// Profil le long d'une radiale : `n + 1` altitudes espacées de `step` à partir de `a`.
 pub fn radial_profile(tiles: &TileSet, a: LatLon, brg: f64, step: f64, n: usize) -> Vec<f64> {
+    let mut last = None;
     (0..=n)
         .map(|i| {
             let p = destination(a, brg, step * i as f64);
-            tiles.elevation(p.lat, p.lon)
+            tiles.elevation_near(p.lat, p.lon, &mut last)
         })
         .collect()
 }

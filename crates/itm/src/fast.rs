@@ -2,7 +2,7 @@
 //! distances croissantes (sous-profils `[0..=k]` d'un même profil).
 //!
 //! Même principe que l'option `-fast N` de Signal-Server :
-//! - **horizons en O(log n)** au lieu de O(n) : vu d'une extrémité, l'horizon est le point de
+//! - **horizons repris de l'appel précédent** au lieu d'un parcours en O(n) : vu d'une extrémité, l'horizon est le point de
 //!   tangence de l'enveloppe convexe supérieure des points `(x_i, z_i − x_i²/2a)` ; l'enveloppe
 //!   est construite au fil de la radiale. Elle dépend du rayon terrestre effectif `a`, qui varie
 //!   un peu d'un sous-profil à l'autre (via la hauteur moyenne) : elle est construite pour un
@@ -14,30 +14,38 @@
 //! - **sommes préfixées** pour la hauteur moyenne du trajet et les régressions linéaires
 //!   (O(1) au lieu de O(n)).
 //!
-//! Le reste (Longley-Rice, variabilité) est le calcul de référence.
+//! Le reste (Longley-Rice, variabilité) est le calcul de référence avec [`FastRadial::loss`], et
+//! sa version vectorisée en `f32` (`batch.rs`) avec [`FastRadial::losses`].
 
-use crate::complex::Complex;
+use crate::batch::{self, Batch, BATCH};
 use crate::core::{
     compute_delta_h_hinted, fdim, find_horizons, quick_pfl_finish, DeltaHHint, QuickPflOut,
 };
 use crate::Warnings;
-use crate::{finish, ground_impedance, refractivity, validate, ItmError, P2pParams, P2pResult};
+use crate::{
+    finish, raise_clutter, refractivity, validate, ItmError, LinkConsts, P2pParams, P2pResult,
+};
 
 /// Pas des ancres de Δh par défaut, comme Signal-Server (`-fast` = `-fast 50`). Sur une carte
-/// de 100 km dans les Alpes : 2,85× plus rapide que le mode exact sur un thread, 99,72 % des
+/// de 100 km dans les Alpes : 5,2× plus rapide que le mode exact sur un thread, 99,73 % des
 /// pixels à 3 dB près. Voir `docs/FAST_MODE.md`.
 pub const FAST_DEFAULT_STRIDE: u32 = 50;
 
 /// Écart relatif de courbure (`1/2a`) au-delà duquel l'enveloppe convexe est reconstruite.
+/// Plus large en mode approché (Δh interpolé), où l'effet est négligeable devant celui de Δh.
 pub const QC_REBUILD_TOL: f64 = 1e-3;
+const QC_REBUILD_TOL_APPROX: f64 = 4e-3;
 
 /// Évaluateur ITM rapide pour une radiale. Les appels à [`FastRadial::loss`] doivent se faire
 /// à `k` croissant (sinon les structures sont reconstruites, ce qui reste correct mais lent).
 pub struct FastRadial<'a> {
     p: P2pParams,
     w0: Warnings,
-    z_g: Complex,
-    z: &'a [f64],
+    consts: LinkConsts,
+    /// Sol nu, qui sert au pied du récepteur
+    ground: &'a [f64],
+    /// Profil avec sursol ; le point récepteur est ramené à `ground` le temps d'un calcul
+    z: Vec<f64>,
     xi: f64,
     stride: usize,
     /// `s0[i]` = Σ z[j], `s1[i]` = Σ j·z[j], pour j < i
@@ -49,6 +57,8 @@ pub struct FastRadial<'a> {
     hull: Vec<u32>,
     hull_y: Vec<f64>,
     qc_ref: f64,
+    /// Positions des horizons précédents sur l'enveloppe, point de départ des suivants
+    tangent: [usize; 2],
     added: usize,
     rebuilds: u64,
     hint: DeltaHHint,
@@ -58,14 +68,21 @@ pub struct FastRadial<'a> {
 }
 
 impl<'a> FastRadial<'a> {
-    /// `z` : profil complet de la radiale (émetteur en 0), au pas `xi` (m). `stride` : pas des
-    /// ancres de Δh (≥ 1).
-    pub fn new(p: &P2pParams, z: &'a [f64], xi: f64, stride: u32) -> Result<Self, ItmError> {
+    /// `ground` : profil complet de la radiale (émetteur en 0), au pas `xi` (m). `stride` : pas
+    /// des ancres de Δh (≥ 1). `clutter_m` : sursol, voir [`raise_clutter`] (0 = aucun).
+    pub fn new(
+        p: &P2pParams,
+        ground: &'a [f64],
+        xi: f64,
+        stride: u32,
+        clutter_m: f64,
+    ) -> Result<Self, ItmError> {
         let mut w0 = Warnings::default();
         validate(p, &mut w0)?;
-        if z.len() < 2 || xi.is_nan() || xi <= 0.0 {
+        if ground.len() < 2 || xi.is_nan() || xi <= 0.0 {
             return Err(ItmError::PathDistance);
         }
+        let z = raise_clutter(ground, clutter_m);
         let n = z.len();
         let mut s0 = Vec::with_capacity(n + 1);
         let mut s1 = Vec::with_capacity(n + 1);
@@ -85,7 +102,8 @@ impl<'a> FastRadial<'a> {
         Ok(Self {
             p: *p,
             w0,
-            z_g: ground_impedance(p),
+            consts: LinkConsts::new(p),
+            ground,
             z,
             xi,
             stride,
@@ -95,6 +113,7 @@ impl<'a> FastRadial<'a> {
             hull: Vec::new(),
             hull_y: Vec::new(),
             qc_ref: f64::NAN,
+            tangent: [0; 2],
             added: 1,
             rebuilds: 0,
             hint: DeltaHHint::default(),
@@ -112,13 +131,19 @@ impl<'a> FastRadial<'a> {
     #[inline]
     fn h_sys(&self, np: usize) -> f64 {
         let p10 = (0.1 * np as f64) as usize;
-        (self.s0[np - p10 + 1] - self.s0[p10]) / (np - 2 * p10 + 1) as f64
+        // Trajet court : le point récepteur, sans sursol, entre dans la moyenne.
+        let top = if p10 == 0 {
+            self.s0[np] + self.ground[np]
+        } else {
+            self.s0[np - p10 + 1]
+        };
+        (top - self.s0[p10]) / (np - 2 * p10 + 1) as f64
     }
 
     /// `LinearLeastSquaresFit` sur `z[0..=np]`, par sommes préfixées.
     #[inline]
     fn lls(&self, np: usize, d_start: f64, d_end: f64) -> (f64, f64) {
-        let (z, xi) = (self.z, self.xi);
+        let (z, xi) = (&self.z, self.xi);
         let np_i = np as i64;
         let mut i_start = fdim(d_start / xi, 0.0) as i64;
         let mut i_end = np_i - fdim(np as f64, d_end / xi) as i64;
@@ -168,7 +193,12 @@ impl<'a> FastRadial<'a> {
 
     /// Met l'enveloppe à jour pour les points intérieurs `1..np`, à la courbure `qc`.
     fn advance(&mut self, np: usize, qc: f64) {
-        let drift = (qc - self.qc_ref).abs() > QC_REBUILD_TOL * qc;
+        let tol = if self.stride == 1 {
+            QC_REBUILD_TOL
+        } else {
+            QC_REBUILD_TOL_APPROX
+        };
+        let drift = (qc - self.qc_ref).abs() > tol * qc;
         if drift || np < self.added || self.qc_ref.is_nan() {
             if !self.qc_ref.is_nan() {
                 self.rebuilds += 1;
@@ -187,11 +217,11 @@ impl<'a> FastRadial<'a> {
     /// Horizons (angles, distances) du sous-profil `[0..=np]` pour le rayon effectif `a_e` ;
     /// même convention que [`find_horizons`].
     fn horizons(&mut self, np: usize, a_e: f64) -> ([f64; 2], [f64; 2]) {
-        let (z, xi) = (self.z, self.xi);
+        let xi = self.xi;
         let h = [self.p.h_tx_m, self.p.h_rx_m];
         let d = np as f64 * xi;
-        let z_tx = z[0] + h[0];
-        let z_rx = z[np] + h[1];
+        let z_tx = self.z[0] + h[0];
+        let z_rx = self.z[np] + h[1];
         let mut theta = [
             (z_rx - z_tx) / d - d / (2.0 * a_e),
             -(z_rx - z_tx) / d - d / (2.0 * a_e),
@@ -201,45 +231,31 @@ impl<'a> FastRadial<'a> {
             return (theta, d_hzn);
         }
         self.advance(np, 0.5 / a_e);
+        let z = &self.z;
         let n = self.hull.len();
-        let x = |m: usize| self.hull[m] as f64 * xi;
-        let y = |m: usize| self.hull_y[m];
 
-        // Émetteur : pente maximale depuis (0, z_tx). Unimodale le long de l'enveloppe.
-        let (mut lo, mut hi) = (0, n - 1);
-        while lo < hi {
-            let m = (lo + hi) / 2;
-            if (y(m) - z_tx) * x(m + 1) < (y(m + 1) - z_tx) * x(m) {
-                lo = m + 1;
-            } else {
-                hi = m;
-            }
-        }
+        // L'angle est unimodal le long de l'enveloppe et l'horizon bouge peu d'un point au
+        // suivant : montée locale depuis l'horizon précédent.
         let t_tx = |i: usize| (z[i] - z_tx) / self.d_tx[i] - self.d_tx[i] / (2.0 * a_e);
-        let best = refine(&self.hull, lo, t_tx);
-        let t = t_tx(best);
+        let m = climb(&self.hull, self.tangent[0].min(n - 1), t_tx);
+        self.tangent[0] = m;
+        let i = self.hull[m] as usize;
+        let t = t_tx(i);
         if t > theta[0] {
             theta[0] = t;
-            d_hzn[0] = self.d_tx[best];
+            d_hzn[0] = self.d_tx[i];
         }
-
-        // Récepteur : tangente depuis (d, z_rx − qc·d²), à droite de tous les points.
-        let y_p = z_rx - self.qc_ref * d * d;
-        let (mut lo, mut hi) = (0, n - 1);
-        while lo < hi {
-            let m = (lo + hi) / 2;
-            if (y(m) - y_p) * (d - x(m + 1)) < (y(m + 1) - y_p) * (d - x(m)) {
-                lo = m + 1;
-            } else {
-                hi = m;
-            }
-        }
-        // Choix du point avec la distance approchée, puis angle et distance avec la
-        // distance accumulée exactement comme la référence.
-        let t_rx_at = |i: usize, dr: f64| -(z_rx - z[i]) / dr - dr / (2.0 * a_e);
-        let best = refine(&self.hull, lo, |i| t_rx_at(i, (np - i) as f64 * xi));
-        let dr = repeated_sub(d, xi, best);
-        let t = t_rx_at(best, dr);
+        // Choix du point avec la distance approchée, puis angle et distance avec la distance
+        // accumulée exactement comme la référence : un écart d'arrondi changerait les indices
+        // tronqués des régressions.
+        let t_rx = |i: usize, dr: f64| -(z_rx - z[i]) / dr - dr / (2.0 * a_e);
+        let m = climb(&self.hull, self.tangent[1].min(n - 1), |i| {
+            t_rx(i, (np - i) as f64 * xi)
+        });
+        self.tangent[1] = m;
+        let i = self.hull[m] as usize;
+        let dr = repeated_sub(d, xi, i);
+        let t = t_rx(i, dr);
         if t > theta[1] {
             theta[1] = t;
             d_hzn[1] = dr;
@@ -253,6 +269,7 @@ impl<'a> FastRadial<'a> {
         if let Some(v) = self.anchors.get(slot).filter(|v| !v.is_nan()) {
             return *v;
         }
+        let raised = std::mem::replace(&mut self.z[m], self.ground[m]);
         let z = &self.z[..=m];
         let h = [self.p.h_tx_m, self.p.h_rx_m];
         let (gamma_e, _) = refractivity(self.p.n0, self.h_sys(m));
@@ -261,6 +278,7 @@ impl<'a> FastRadial<'a> {
         let d_start = (15.0 * h[0]).min(0.1 * d_hzn[0]);
         let d_end = d - (15.0 * h[1]).min(0.1 * d_hzn[1]);
         let v = compute_delta_h_hinted(z, self.xi, d_start, d_end, Some(&mut self.anchor_hint));
+        self.z[m] = raised;
         if let Some(s) = self.anchors.get_mut(slot) {
             *s = v;
         }
@@ -269,11 +287,80 @@ impl<'a> FastRadial<'a> {
 
     /// Affaiblissement ITM du sous-profil `[0..=k]` (récepteur au point k, k ≥ 1).
     pub fn loss(&mut self, k: usize) -> Result<P2pResult, ItmError> {
+        let (qp, gamma_e, n_s) = self.profile(k)?;
+        finish(&self.consts, self.w0, gamma_e, n_s, &qp, self.xi)
+    }
+
+    /// Affaiblissement aux points `ks` (croissants) : appelle `f(k, perte en dB, angle
+    /// d'horizon de l'émetteur)`, perte NaN si ITM échoue. Bien plus rapide que [`Self::loss`]
+    /// point par point : la fin du calcul se fait par paquets, en `f32` (voir `batch.rs`), sauf
+    /// pour `stride` = 1, qui garde le calcul de référence.
+    pub fn losses(&mut self, ks: impl Iterator<Item = usize>, mut f: impl FnMut(usize, f32, f64)) {
+        if self.stride == 1 {
+            for k in ks {
+                match self.loss(k) {
+                    Ok(r) => f(k, r.loss_db as f32, r.intermediate.terrain_theta_hzn[0]),
+                    Err(_) => f(k, f32::NAN, 0.0),
+                }
+            }
+            return;
+        }
+        let consts = batch::Consts::new(&self.consts);
+        let mut b = Batch::new();
+        let mut at = [(0usize, 0.0f64); BATCH];
+        let mut out = [0.0f32; BATCH];
+        let mut flush = |b: &mut Batch, at: &[(usize, f64); BATCH]| {
+            b.loss(&consts, &mut out);
+            for (&(k, theta), &v) in at.iter().zip(&out).take(b.len()) {
+                f(k, v, theta);
+            }
+            b.clear();
+        };
+        for k in ks {
+            let Ok((qp, gamma_e, n_s)) = self.profile(k) else {
+                continue;
+            };
+            at[b.len()] = (k, qp.terrain_theta_hzn[0]);
+            b.push(&qp, 1.0 / gamma_e, n_s);
+            if b.len() == BATCH {
+                flush(&mut b, &at);
+            }
+        }
+        flush(&mut b, &at);
+    }
+
+    /// Analyse du sous-profil `[0..=k]` : (paramètres du profil, γe, Ns).
+    fn profile(&mut self, k: usize) -> Result<(QuickPflOut, f64, f64), ItmError> {
         if k == 0 || k >= self.z.len() {
             return Err(ItmError::PathDistance);
         }
+        // Avant d'ôter le sursol du point k, qui est intérieur au trajet de l'ancre suivante.
+        let anchored = self.anchored_delta_h(k);
+        let raised = std::mem::replace(&mut self.z[k], self.ground[k]);
+        let r = self.profile_at(k, anchored);
+        self.z[k] = raised;
+        Ok(r)
+    }
+
+    /// Δh interpolé entre les ancres qui encadrent `np` ; `None` : à calculer exactement.
+    fn anchored_delta_h(&mut self, np: usize) -> Option<f64> {
+        let s = self.stride;
+        if s <= 1 || np <= s {
+            return None;
+        }
+        let a = np / s * s;
+        let va = self.anchor(a);
+        if a == np {
+            return Some(va);
+        }
+        let b = (a + s).min(self.z.len() - 1);
+        let vb = self.anchor(b);
+        Some(va + (vb - va) * (np - a) as f64 / (b - a) as f64)
+    }
+
+    fn profile_at(&mut self, np: usize, anchored: Option<f64>) -> (QuickPflOut, f64, f64) {
         let p = self.p;
-        let (xi, np) = (self.xi, k);
+        let xi = self.xi;
         let h = [p.h_tx_m, p.h_rx_m];
         let (gamma_e, n_s) = refractivity(p.n0, self.h_sys(np));
         let a_e = 1.0 / gamma_e;
@@ -282,17 +369,10 @@ impl<'a> FastRadial<'a> {
         let d_start = (15.0 * h[0]).min(0.1 * d_hzn[0]);
         let d_end = d - (15.0 * h[1]).min(0.1 * d_hzn[1]);
 
-        let s = self.stride;
-        let delta_h = if s <= 1 || np <= s {
-            compute_delta_h_hinted(&self.z[..=np], xi, d_start, d_end, Some(&mut self.hint))
-        } else {
-            let a = np / s * s;
-            if a == np {
-                self.anchor(a)
-            } else {
-                let b = (a + s).min(self.z.len() - 1);
-                let (va, vb) = (self.anchor(a), self.anchor(b));
-                va + (vb - va) * (np - a) as f64 / (b - a) as f64
+        let delta_h = match anchored {
+            Some(v) => v,
+            None => {
+                compute_delta_h_hinted(&self.z[..=np], xi, d_start, d_end, Some(&mut self.hint))
             }
         };
 
@@ -306,7 +386,7 @@ impl<'a> FastRadial<'a> {
             (d_start, d_end),
             |a, b| self.lls(np, a, b),
         );
-        finish(&p, self.w0, self.z_g, gamma_e, n_s, &qp, xi)
+        (qp, gamma_e, n_s)
     }
 }
 
@@ -325,10 +405,13 @@ fn repeated_sub(mut x: f64, y: f64, mut n: usize) -> f64 {
         let lo = f64::from_bits(x.to_bits() & 0xfff0_0000_0000_0000);
         let u = lo * f64::EPSILON;
         let q = y / u;
-        let delta = q.round() * u;
-        let tie = q - q.floor() == 0.5;
-        let fit = if delta > 0.0 && !tie {
-            ((x - lo) / delta).floor() as usize
+        // Conversions entières plutôt que `floor`/`round`, qui sont des appels de fonction sans
+        // SSE4.1 ; q est positif et tient dans un i64 (sinon delta > x : pas à pas).
+        let whole = q as i64 as f64;
+        let frac = q - whole;
+        let delta = (whole + f64::from(u8::from(frac > 0.5))) * u;
+        let fit = if delta > 0.0 && frac != 0.5 {
+            ((x - lo) / delta) as usize
         } else {
             0
         };
@@ -348,31 +431,28 @@ fn repeated_sub(mut x: f64, y: f64, mut n: usize) -> f64 {
     x
 }
 
-/// Part du sommet `m` de l'enveloppe (choisi avec la courbure de référence) et suit
-/// l'enveloppe tant que l'angle exact `f` augmente ; égalité : l'indice le plus petit,
-/// comme la référence (`>` strict en parcourant le profil).
+/// Monte le long de l'enveloppe depuis le sommet `m` tant que l'angle `f` augmente ; égalité :
+/// l'indice le plus petit, comme la référence. Renvoie la position sur l'enveloppe.
 #[inline]
-fn refine<F: Fn(usize) -> f64>(hull: &[u32], mut m: usize, f: F) -> usize {
+fn climb<F: Fn(usize) -> f64>(hull: &[u32], mut m: usize, f: F) -> usize {
     let mut best = f(hull[m] as usize);
-    while m > 0 {
-        let v = f(hull[m - 1] as usize);
-        if v >= best {
-            best = v;
-            m -= 1;
-        } else {
-            break;
-        }
-    }
     while m + 1 < hull.len() {
         let v = f(hull[m + 1] as usize);
-        if v > best {
-            best = v;
-            m += 1;
-        } else {
+        if v <= best {
             break;
         }
+        best = v;
+        m += 1;
     }
-    hull[m] as usize
+    while m > 0 {
+        let v = f(hull[m - 1] as usize);
+        if v < best {
+            break;
+        }
+        best = v;
+        m -= 1;
+    }
+    m
 }
 
 #[cfg(test)]
@@ -462,7 +542,7 @@ mod tests {
         let p = params();
         let xi = 92.66;
         for z in profiles() {
-            let mut fr = FastRadial::new(&p, &z, xi, 1).unwrap();
+            let mut fr = FastRadial::new(&p, &z, xi, 1, 0.0).unwrap();
             for k in 2..z.len() {
                 let (gamma_e, _) = refractivity(p.n0, fr.h_sys(k));
                 let a_e = 1.0 / gamma_e;
@@ -491,11 +571,16 @@ mod tests {
     fn stride_1_close_to_exact() {
         let p = params();
         let xi = 92.66;
-        for z in profiles() {
-            let mut fr = FastRadial::new(&p, &z, xi, 1).unwrap();
+        for (z, clutter) in profiles()
+            .into_iter()
+            .flat_map(|z| [(z.clone(), 0.0), (z, 15.0)])
+        {
+            let mut fr = FastRadial::new(&p, &z, xi, 1, clutter).unwrap();
             for k in 2..z.len() {
                 let ra = fr.loss(k).unwrap();
-                let rb = p2p(&p, &z[..=k], xi).unwrap();
+                let mut raised = raise_clutter(&z[..=k], clutter);
+                raised[k] = z[k];
+                let rb = p2p(&p, &raised, xi).unwrap();
                 let (a, b) = (ra.loss_db, rb.loss_db);
                 assert!(
                     (a - b).abs() < 1e-6,
@@ -508,13 +593,53 @@ mod tests {
         }
     }
 
+    /// Le calcul par paquets (`f32`) suit la référence, dans tous les modes de variabilité et
+    /// aussi là où la terre lisse sort de son domaine (20 MHz sur sol très conducteur).
+    #[test]
+    fn losses_match_loss() {
+        let xi = 92.66;
+        for (i, z) in profiles().iter().cycle().take(48).enumerate() {
+            let p = P2pParams {
+                f_mhz: [20.4, 145.0, 868.0, 5800.0][i % 4],
+                sigma: [0.005, 3.6][i / 4 % 2],
+                mdvar: (i % 4 + i / 4 % 4 * 10) as i32,
+                time: [10.0, 50.0, 99.0][i % 3],
+                location: [30.0, 80.0][i % 2],
+                situation: [50.0, 95.0][i / 2 % 2],
+                climate: crate::Climate::from_i32(1 + (i % 7) as i32).unwrap(),
+                ..params()
+            };
+            let mut reference = FastRadial::new(&p, z, xi, 50, 0.0).unwrap();
+            let mut seen = 0;
+            let mut fr = FastRadial::new(&p, z, xi, 50, 0.0).unwrap();
+            fr.losses(2..z.len(), |k, loss, theta| {
+                let r = reference.loss(k).unwrap();
+                assert!(
+                    (f64::from(loss) - r.loss_db).abs() < 0.01,
+                    "k={k} {p:?}: {loss} vs {}",
+                    r.loss_db
+                );
+                assert_eq!(theta, r.intermediate.terrain_theta_hzn[0]);
+                seen += 1;
+            });
+            assert_eq!(seen, z.len() - 2);
+        }
+    }
+
+    #[test]
+    fn clutter_skips_water() {
+        let ground = [300.0, 310.0, 230.5, 230.5, 230.5, 240.0, 241.0];
+        let want = [300.0, 325.0, 230.5, 230.5, 230.5, 255.0, 256.0];
+        assert_eq!(raise_clutter(&ground, 15.0), want);
+    }
+
     #[test]
     fn stride_50_bounded_error() {
         let p = params();
         let xi = 92.66;
         let (mut n, mut within) = (0usize, 0usize);
         for z in profiles() {
-            let mut fr = FastRadial::new(&p, &z, xi, 50).unwrap();
+            let mut fr = FastRadial::new(&p, &z, xi, 50, 0.0).unwrap();
             // Pas irréguliers, comme en mode « nearest » (points sautés).
             let mut k = 2;
             while k < z.len() {

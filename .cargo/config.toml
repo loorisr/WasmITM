@@ -1,0 +1,3 @@
+# The fast mode is vectorised by the compiler; needs a browser with WebAssembly SIMD.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
