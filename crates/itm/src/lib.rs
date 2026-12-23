@@ -15,6 +15,7 @@ mod complex;
 pub mod core;
 mod fast;
 mod variability;
+mod walk;
 
 use complex::Complex;
 
@@ -341,6 +342,9 @@ const WATER_FLAT_M: f64 = 1e-3;
 /// l'appelant doit remettre le sol nu au pied du récepteur.
 pub fn raise_clutter(ground: &[f64], clutter_m: f64) -> Vec<f64> {
     let mut z = ground.to_vec();
+    if clutter_m == 0.0 {
+        return z;
+    }
     let flat = |a: usize, b: usize| (ground[a] - ground[b]).abs() < WATER_FLAT_M;
     for i in 1..z.len() {
         if !(flat(i - 1, i) || i + 1 < z.len() && flat(i, i + 1)) {

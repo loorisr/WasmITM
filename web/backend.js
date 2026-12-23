@@ -240,7 +240,8 @@ async function computeCoverage(body, onProgress, signal) {
     // 2) Radials, distributed block by block on demand.
     const n = plan.radials, nk = plan.nk;
     const polar = new Float32Array(n * nk).fill(NaN);
-    const chunk = Math.max(4, Math.ceil(n / (workers.length * 24)));
+    // Whole groups of radials sharing their Δh anchors (`block`), to avoid computing them twice.
+    const chunk = Math.ceil(Math.max(4, n / (workers.length * 24)) / plan.block) * plan.block;
     let next = 0, done = 0, calls = 0, errors = 0, missing = 0;
     onProgress?.({ phase: 'itm', done: 0, total: n });
     await Promise.all(workers.map(async w => {

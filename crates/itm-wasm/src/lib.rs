@@ -522,7 +522,7 @@ struct CoverageRequest {
     /// `nearest` (défaut, un appel ITM par pixel) ou `bilinear` (ancien rendu lissé)
     #[serde(default)]
     interp: coverage::Interp,
-    /// ITM rapide, approché : absent / `false` / 0 = exact (défaut) ; `true` = N=50 ;
+    /// ITM rapide, approché : absent / `false` / 0 = exact (défaut) ; `true` = N=20 ;
     /// entier N ≥ 1 = Δh recalculé tous les N pas (1 : quasi exact)
     #[serde(default)]
     fast: FastOpt,
@@ -645,7 +645,8 @@ pub fn coverage_tiles(body: &str) -> JsResult<String> {
 }
 
 /// Phase 1 (un seul worker) : plan de la couverture, gardé dans l'état du worker.
-/// Renvoie `{"radials", "nk", "width", "height"}`.
+/// Renvoie `{"radials", "block", "nk", "width", "height"}`. `block` : les blocs de radiales
+/// gagnent à en être des multiples (ancres de Δh partagées) ; le résultat n'en dépend pas.
 #[wasm_bindgen]
 pub fn coverage_plan(body: &str) -> JsResult<String> {
     let run = || -> Result<String, AppError> {
@@ -653,6 +654,7 @@ pub fn coverage_plan(body: &str) -> JsResult<String> {
         let plan = coverage::plan(&spec);
         let out = json!({
             "radials": plan.geom.n_radials,
+            "block": coverage::shared_stride(&spec, plan.n_steps),
             "nk": plan.nk,
             "width": plan.geom.width,
             "height": plan.geom.height,
@@ -909,7 +911,7 @@ mod tests {
 
     #[test]
     fn fast_option_accepts_bool_and_integer() {
-        for (value, stride) in [("true", 50), ("false", 0), ("0", 0), ("12", 12)] {
+        for (value, stride) in [("true", 20), ("false", 0), ("0", 0), ("12", 12)] {
             let (_, spec) =
                 coverage_check(&format!(r#"{P2P},"fast":{value}}}"#)).expect("valid fast value");
             assert_eq!(spec.fast, stride);

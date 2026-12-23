@@ -124,7 +124,7 @@ impl VarConsts {
 }
 
 /// [`VarConsts`] en `f32`, branches déjà résolues : chaque terme a un facteur, nul s'il ne
-/// s'applique pas. Une courbe est `[c1, c2, x1, x2, x3]`.
+/// s'applique pas. Une courbe est `[c1, c2, 1/x1, x2, 1/x3]`.
 pub(crate) struct VarConstsF32 {
     pub d_ex_f: f32,
     pub sigma_s_on: f32,
@@ -143,10 +143,19 @@ pub(crate) struct VarConstsF32 {
 }
 
 impl VarConsts {
+    /// Quantiles négligeables (50 % de temps, de lieux et de situations) : moins de 0,001 dB.
+    pub(crate) fn is_median(&self) -> bool {
+        [self.z_t, self.z_l, self.z_s]
+            .iter()
+            .all(|z| z.abs() < 2e-5)
+    }
+
     pub(crate) fn to_f32(self) -> VarConstsF32 {
         let (c, m, z_t, z_l, z_s) = (self.c, self.mode, self.z_t, self.z_l, self.z_s);
         let on = |b: bool| f32::from(u8::from(b));
         let when = |b: bool, v: f64| if b { v as f32 } else { 0.0 };
+        let curve =
+            |[c1, c2, x1, x2, x3]: [f64; 5]| [c1, c2, 1.0 / x1, x2, 1.0 / x3].map(|v| v as f32);
         let minus = z_t < 0.0;
         let f = if minus {
             self.g_minus
@@ -164,13 +173,15 @@ impl VarConsts {
             d_ex_f: self.d_ex_f as f32,
             sigma_s_on: on(!self.plus20),
             sigma_l_on: on(!self.plus10),
-            v_med: ALL_YEAR.map(|row| row[c] as f32),
-            sigma_t: if minus {
-                [BSM1, BSM2, XSM1, XSM2, XSM3]
-            } else {
-                [BSP1, BSP2, XSP1, XSP2, XSP3]
-            }
-            .map(|row| row[c] as f32),
+            v_med: curve(ALL_YEAR.map(|row| row[c])),
+            sigma_t: curve(
+                if minus {
+                    [BSM1, BSM2, XSM1, XSM2, XSM3]
+                } else {
+                    [BSP1, BSP2, XSP1, XSP2, XSP3]
+                }
+                .map(|row| row[c]),
+            ),
             sigma_t_f: f as f32,
             yt2_f: (z_t * z_t / (7.8 + zs2)) as f32,
             yl2_f: (z_l * z_l / (24.0 + zs2)) as f32,

@@ -43,7 +43,7 @@ if (!isMainThread) {
     let calls = 0, errors = 0, missing = 0;
     const W = +nw;
     const workers = Array.from({ length: W }, () => new Worker(fileURLToPath(import.meta.url), { workerData: { dir, body, keys, needed } }));
-    const chunk = Math.max(4, Math.ceil(n / (W * 24)));
+    const chunk = Math.ceil(Math.max(4, n / (W * 24)) / plan.block) * plan.block;
     let next = 0;
     const tItm = performance.now();
     await Promise.all(workers.map(w => new Promise(resolve => {
