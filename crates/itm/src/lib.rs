@@ -13,6 +13,7 @@ mod complex;
 /// Pas une API stable.
 #[doc(hidden)]
 pub mod core;
+mod delta_h;
 mod fast;
 mod variability;
 mod walk;

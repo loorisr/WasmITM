@@ -79,9 +79,9 @@
         </select>
       </div>
       <div><label>ITM computation</label>
-        <select id="cov-fast" title="Exact: reference computation at every pixel. Near-exact: accelerated horizons, same result to within 0.02 dB (about 1.8× faster). Fast: Δh recomputed every 20 steps on one radial out of 8, and interpolated in between (about 20× faster with one worker; 99.9 % of pixels within 3 dB at 145 MHz, 98.5 % in the worst case measured: flat country at 868 MHz with clutter).">
+        <select id="cov-fast" title="Exact: reference computation at every pixel. Near-exact: accelerated horizons, same result to within 0.02 dB (3 to 4× faster). Fast: Δh recomputed every 20 steps on one radial out of 8, and interpolated in between (about 20× faster with one worker; 99.9 % of pixels within 3 dB at 145 MHz, 98.5 % in the worst case measured: flat country at 868 MHz with clutter).">
           <option value="20">Fast, approximate (×20)</option>
-          <option value="1">Near-exact (×1.8)</option>
+          <option value="1">Near-exact (×3)</option>
           <option value="0">Exact</option>
         </select>
       </div>
