@@ -397,7 +397,7 @@ fn loss_impl(b: &mut Batch, kind: Kind, c: &Consts, out: &mut [f32; BATCH]) {
 /// moins est du régime `r`.
 #[inline(always)]
 fn next_groups(regime: &[f32; BATCH], g: usize, n: usize, r: f32) -> Option<(usize, usize)> {
-    let mut groups = regime[g..n].chunks_exact(LANES);
+    let mut groups = regime[g..n].as_chunks::<LANES>().0.iter();
     let from = g + LANES * groups.position(|v| v.contains(&r))?;
     let len = groups.take_while(|v| v.contains(&r)).count() + 1;
     Some((from, from + LANES * len))
