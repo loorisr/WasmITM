@@ -65,6 +65,7 @@ pub struct Tile {
     pub lat0: f64,
     pub dlon: f64,
     pub dlat: f64,
+    /// Altitudes (m), valeurs aberrantes ramenées à 0
     pub data: Vec<f32>,
 }
 
@@ -87,10 +88,10 @@ impl Tile {
     }
 }
 
-fn clean(v: f32) -> f64 {
+fn clean(v: f32) -> f32 {
     // Copernicus n'a pas de nodata officiel ; on protège quand même contre les valeurs aberrantes.
     if v.is_finite() && v > -1000.0 && v < 9000.0 {
-        v as f64
+        v
     } else {
         0.0
     }
@@ -142,12 +143,8 @@ fn read_geotiff_inner(bytes: &[u8]) -> Result<Tile, Box<dyn std::error::Error>> 
     if data.len() != (w as usize) * (h as usize) {
         return Err("unexpected data size (multiple bands?)".into());
     }
-    if let Some(nd) = nodata {
-        for v in data.iter_mut() {
-            if *v == nd {
-                *v = 0.0;
-            }
-        }
+    for v in data.iter_mut() {
+        *v = if Some(*v) == nodata { 0.0 } else { clean(*v) };
     }
     Ok(Tile {
         width: w as usize,
@@ -180,6 +177,9 @@ pub fn keys_for_bbox(south: f64, west: f64, north: f64, east: f64) -> Vec<TileKe
     }
     keys
 }
+
+/// Dernière tuile utilisée (`None` : mer), pour ne pas la rechercher à chaque point.
+type LastTile<'a> = Option<(TileKey, Option<&'a Tile>)>;
 
 /// Ensemble de tuiles chargées. `None` = tuile inexistante (mer).
 #[derive(Default)]
@@ -234,10 +234,12 @@ impl TileSet {
         (n, key)
     }
 
-    fn nearest_global(&self, lat: f64, lon: f64) -> f64 {
-        let key = TileKey::containing(lat, lon);
+    fn nearest_global(&self, lat: f64, lon: f64, dlat: f64) -> f64 {
+        // Les centres de pixels sont sur `k/1200` : à une latitude entière (46,0 par
+        // exemple), c'est la première ligne de la tuile du dessous (N45), pas N46.
+        let key = TileKey::containing(lat - 0.5 * dlat, lon);
         match self.tiles.get(&key) {
-            Some(Some(t)) => clean(t.nearest(lat, lon)),
+            Some(Some(t)) => f64::from(t.nearest(lat, lon)),
             Some(None) => 0.0,
             None => self.note_missing(key),
         }
@@ -251,24 +253,13 @@ impl TileSet {
 
     /// Like [`TileSet::elevation`] for a run of neighbouring points: `last` keeps the
     /// last tile used, to avoid looking it up again for each point.
-    pub fn elevation_near<'a>(
-        &'a self,
-        lat: f64,
-        lon: f64,
-        last: &mut Option<(TileKey, &'a Tile)>,
-    ) -> f64 {
+    pub fn elevation_near<'a>(&'a self, lat: f64, lon: f64, last: &mut LastTile<'a>) -> f64 {
         let lon = normalize_lon(lon);
         let key = TileKey::containing(lat, lon);
-        let t = match *last {
-            Some((k, t)) if k == key => t,
-            _ => match self.tiles.get(&key) {
-                Some(Some(t)) => {
-                    *last = Some((key, t));
-                    t
-                }
-                Some(None) => return 0.0,
-                None => return self.note_missing(key),
-            },
+        let t = match self.tile_near(key, last) {
+            Some(Some(t)) => t,
+            Some(None) => return 0.0,
+            None => return self.note_missing(key),
         };
         let fc = (lon - t.lon0) / t.dlon;
         let fr = (t.lat0 - lat) / t.dlat;
@@ -278,12 +269,12 @@ impl TileSet {
         let (c0, r0) = (c0 as i64, r0 as i64);
         let get = |r: i64, c: i64| -> f64 {
             if r >= 0 && c >= 0 && (r as usize) < t.height && (c as usize) < t.width {
-                clean(t.px(r as usize, c as usize))
+                f64::from(t.px(r as usize, c as usize))
             } else {
                 // Pixel dans une tuile voisine
                 let la = t.lat0 - r as f64 * t.dlat;
                 let lo = normalize_lon(t.lon0 + c as f64 * t.dlon);
-                self.nearest_global(la, lo)
+                self.nearest_global(la, lo, t.dlat)
             }
         };
         let v00 = get(r0, c0);
@@ -293,6 +284,56 @@ impl TileSet {
         let top = v00 * (1.0 - wx) + v01 * wx;
         let bot = v10 * (1.0 - wx) + v11 * wx;
         top * (1.0 - wy) + bot * wy
+    }
+
+    /// Tuile de clé `key` : `None` si elle n'est pas chargée, `Some(None)` en mer.
+    fn tile_near<'a>(&'a self, key: TileKey, last: &mut LastTile<'a>) -> Option<Option<&'a Tile>> {
+        match *last {
+            Some((k, t)) if k == key => Some(t),
+            _ => {
+                let t = self.tiles.get(&key)?.as_ref();
+                *last = Some((key, t));
+                Some(t)
+            }
+        }
+    }
+
+    /// Altitudes des points `lat + q·dlat, lon + q·dlon`, comme [`TileSet::elevation_near`] à
+    /// l'arrondi `f32` près. Plus rapide : un segment qui tient dans une tuile n'est testé
+    /// qu'une fois.
+    pub fn elevation_line<'a>(
+        &'a self,
+        (lat, lon): (f64, f64),
+        (dlat, dlon): (f64, f64),
+        out: &mut [f64],
+        last: &mut LastTile<'a>,
+    ) {
+        if let Some(Some(t)) = self.tile_near(TileKey::containing(lat, lon), last) {
+            let (c0, r0) = ((lon - t.lon0) / t.dlon, (t.lat0 - lat) / t.dlat);
+            let (dc, dr) = (dlon / t.dlon, -dlat / t.dlat);
+            let at = |q: usize| (c0 + q as f64 * dc, r0 + q as f64 * dr);
+            // Positions monotones : les deux bouts suffisent à garantir les points intermédiaires.
+            let inside = |(c, r): (f64, f64)| {
+                c >= 0.0 && r >= 0.0 && c < (t.width - 1) as f64 && r < (t.height - 1) as f64
+            };
+            if inside(at(0)) && inside(at(out.len().saturating_sub(1))) {
+                for (q, o) in out.iter_mut().enumerate() {
+                    let (c, r) = at(q);
+                    let (ci, ri) = (c as i32, r as i32);
+                    let (wx, wy) = ((c - f64::from(ci)) as f32, (r - f64::from(ri)) as f32);
+                    let i = ri as usize * t.width + ci as usize;
+                    let (a, b) = (&t.data[i..i + 2], &t.data[i + t.width..i + t.width + 2]);
+                    let top = a[0] + (a[1] - a[0]) * wx;
+                    let bot = b[0] + (b[1] - b[0]) * wx;
+                    *o = f64::from(top + (bot - top) * wy);
+                }
+                return;
+            }
+        }
+        for (q, o) in out.iter_mut().enumerate() {
+            let q = q as f64;
+            *o = self.elevation_near(lat + q * dlat, lon + q * dlon, last);
+        }
     }
 }
 
@@ -416,5 +457,85 @@ mod tests {
         let expected = ((200.0 + 13.0) / 2.0 + (300.0 + 0.0) / 2.0) / 2.0;
         assert!((ts.elevation(45.0, 5.0) - expected).abs() < 1e-9);
         assert_eq!(ts.take_missing().0, 0);
+    }
+    /// Copernicus layout: pixel centres on `k/1200`, the first row on the north edge.
+    fn copernicus_tile(lat: i32, lon: i32, f: impl Fn(f64, f64) -> f32) -> (TileKey, Option<Tile>) {
+        const N: usize = 1200;
+        let d = 1.0 / N as f64;
+        let (lon0, lat0) = (f64::from(lon), f64::from(lat) + 1.0);
+        let data = (0..N * N)
+            .map(|i| f(lat0 - (i / N) as f64 * d, lon0 + (i % N) as f64 * d))
+            .collect();
+        let tile = Tile {
+            width: N,
+            height: N,
+            lon0,
+            lat0,
+            dlon: d,
+            dlat: d,
+            data,
+        };
+        (TileKey { lat, lon }, Some(tile))
+    }
+
+    /// Just above an integer latitude, the lower pixels are the first row of the tile below.
+    #[test]
+    fn south_edge_reads_the_tile_below() {
+        let plane = |lat: f64, lon: f64| ((lat - 44.0) * 1000.0 + (lon - 5.0) * 300.0) as f32;
+        let mut ts = TileSet::default();
+        for (la, lo) in [(44, 5), (45, 5)] {
+            let (k, t) = copernicus_tile(la, lo, plane);
+            ts.insert(k, t);
+        }
+        for q in 0..=10 {
+            let lat = 45.0 + f64::from(q) * 0.2 / 1200.0;
+            let (z, want) = (ts.elevation(lat, 5.5), f64::from(plane(lat, 5.5)));
+            assert!((z - want).abs() < 1e-3, "{lat}: {z} vs {want}");
+        }
+        assert_eq!(ts.take_missing().0, 0);
+    }
+
+    /// Same elevations by segment as point by point, across tiles, sea and unloaded tiles.
+    #[test]
+    fn elevation_line_matches_elevation() {
+        let relief =
+            |lat: f64, lon: f64| (400.0 + 300.0 * (lat * 900.0).sin() * (lon * 700.0).cos()) as f32;
+        let mut ts = TileSet::default();
+        for (la, lo) in [(44, 5), (45, 5), (45, 6)] {
+            let (k, t) = copernicus_tile(la, lo, relief);
+            ts.insert(k, t);
+        }
+        ts.insert(TileKey { lat: 44, lon: 6 }, None); // sea; (43, 5) is not loaded
+        let px = 1.0 / 1200.0;
+        for (lat, lon) in [
+            (45.2, 5.75),
+            (45.0 + 3.0 * px, 5.5),
+            (45.0, 6.0),
+            (44.5, 6.0 - 3.0 * px),
+            (44.5, 6.5),
+            (44.0 + 3.0 * px, 5.5),
+        ] {
+            for (dy, dx) in [
+                (0.7, 0.3),
+                (-0.7, 0.7),
+                (-1.0, 0.0),
+                (0.0, 1.0),
+                (0.4, -0.9),
+            ] {
+                let (dlat, dlon) = (dy * px, dx * px);
+                let mut line = [-1.0; 16];
+                ts.elevation_line((lat, lon), (dlat, dlon), &mut line, &mut None);
+                let missing = ts.take_missing().0;
+                for (q, z) in line.iter().enumerate() {
+                    let q = q as f64;
+                    let want = ts.elevation(lat + q * dlat, lon + q * dlon);
+                    assert!(
+                        (z - want).abs() < 1e-3 || (z.is_nan() && want.is_nan()),
+                        "({lat},{lon}) {q}: {z} vs {want}"
+                    );
+                }
+                assert_eq!(ts.take_missing().0, missing);
+            }
+        }
     }
 }

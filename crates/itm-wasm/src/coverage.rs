@@ -21,7 +21,7 @@ use std::f64::consts::TAU;
 use serde::{Deserialize, Serialize};
 
 use crate::dem::TileSet;
-use crate::geo::{bearing, distance, radial_profile, LatLon, EARTH_R};
+use crate::geo::{radial_profile_approx, radial_profile_with, step_trig, LatLon, EARTH_R};
 use crate::radio::TxAntenna;
 
 pub struct CoverageSpec {
@@ -37,7 +37,8 @@ pub struct CoverageSpec {
     pub max_radials: usize,
     pub interp: Interp,
     /// Mode ITM rapide, approché (comme `-fast N` de Signal-Server) : 0 = exact (défaut) ;
-    /// N ≥ 1 = horizons accélérés et Δh recalculé tous les N pas, interpolé entre deux.
+    /// N ≥ 1 = horizons accélérés et Δh recalculé tous les N pas, interpolé entre deux et, pour
+    /// N ≥ 5, partagé entre radiales voisines ([`SharedDeltaH`]).
     pub fast: u32,
 }
 
@@ -55,11 +56,21 @@ enum RadialItm<'a> {
 }
 
 impl<'a> RadialItm<'a> {
-    fn new(spec: &'a CoverageSpec, ground: &'a [f64], step: f64) -> Self {
+    /// `shared` : ancres de Δh communes à la carte, et indice de cette radiale.
+    fn new(
+        spec: &'a CoverageSpec,
+        ground: &'a [f64],
+        step: f64,
+        shared: Option<(&SharedDeltaH, usize)>,
+    ) -> Self {
         if spec.fast > 0 {
-            if let Ok(f) =
+            if let Ok(mut f) =
                 itm::FastRadial::new(&spec.params, ground, step, spec.fast, spec.clutter_m)
             {
+                if let Some((s, j)) = shared {
+                    let (a, b, w) = s.around(j);
+                    f.set_anchors(a, b, w);
+                }
                 return RadialItm::Fast(Box::new(f));
             }
         }
@@ -109,6 +120,76 @@ impl<'a> RadialItm<'a> {
             RadialItm::Fast(f) => f.losses(ks, |k, loss, theta| store(k, loss.into(), theta)),
         }
         (calls, errors)
+    }
+}
+
+/// Δh aux ancres, calculé sur une radiale sur `every` et interpolé en azimut pour les autres.
+/// Limité aux radiales d'un bloc : les ancres ne dépendent pas du découpage entre workers.
+struct SharedDeltaH {
+    every: usize,
+    n_rad: usize,
+    /// Indice (en multiples de `every`) de la première radiale calculée
+    first: usize,
+    anchors: Vec<Vec<f64>>,
+}
+
+/// Une radiale sur combien calcule ses ancres de Δh (1 : pas de partage). Le nombre de radiales
+/// sautées suit le pas N : la précision en azimut reste cohérente avec celle le long de la
+/// radiale.
+pub fn shared_stride(spec: &CoverageSpec, n_steps: usize) -> usize {
+    let every = (spec.fast as usize * 2 / 5).min(8);
+    if every < 2 || n_steps <= spec.fast as usize {
+        1
+    } else {
+        every
+    }
+}
+
+impl SharedDeltaH {
+    /// Ancres utiles aux radiales `j0..j1` ; `None` quand le partage ne sert à rien.
+    fn new(
+        tiles: &TileSet,
+        spec: &CoverageSpec,
+        g: &GridGeom,
+        trig: &[(f64, f64)],
+        (j0, j1): (usize, usize),
+    ) -> Option<Self> {
+        let every = shared_stride(spec, trig.len() - 1);
+        if every < 2 || j0 >= j1 {
+            return None;
+        }
+        let first = j0 / every;
+        let anchors = (first..=(j1 - 1) / every + 1)
+            .map(|i| {
+                // Le dernier intervalle revient à la radiale 0.
+                let j = if i * every < g.n_radials {
+                    i * every
+                } else {
+                    0
+                };
+                let brg = TAU * j as f64 / g.n_radials as f64;
+                let elev = profile(tiles, spec, brg, trig);
+                itm::FastRadial::new(&spec.params, &elev, g.step_m, spec.fast, spec.clutter_m)
+                    .map_or(Vec::new(), |f| f.anchors())
+            })
+            .collect();
+        Some(Self {
+            every,
+            n_rad: g.n_radials,
+            first,
+            anchors,
+        })
+    }
+
+    /// Radiales calculées de part et d'autre de `j`, et position de `j` entre les deux.
+    fn around(&self, j: usize) -> (&[f64], &[f64], f64) {
+        let i = j / self.every;
+        let start = i * self.every;
+        // Le dernier intervalle, qui revient à la radiale 0, peut être plus court.
+        let len = self.every.min(self.n_rad - start);
+        let w = (j - start) as f64 / len as f64;
+        let i = i - self.first;
+        (&self.anchors[i], &self.anchors[i + 1], w)
     }
 }
 
@@ -244,30 +325,128 @@ pub struct CoverageStats {
     pub elapsed_ms: u128,
 }
 
-/// Position polaire fractionnaire (indice de radiale, indice de pas) d'un point, ou `None`
-/// au-delà du rayon.
-fn polar_pos(
-    tx: LatLon,
-    p: LatLon,
+/// Position polaire des pixels de la grille vus de l'émetteur : mêmes formules que
+/// [`crate::geo::distance`] et [`crate::geo::bearing`], sinus et cosinus calculés une fois par
+/// ligne et par colonne.
+struct PolarMap<'a> {
+    g: &'a GridGeom,
     radius_m: f64,
-    step: f64,
     n_steps: usize,
-    n_rad: usize,
-) -> Option<(f64, f64)> {
-    let d = distance(tx, p);
-    if d > radius_m {
-        return None;
-    }
-    let fk = (d / step).min(n_steps as f64);
-    let fj = if d < 1e-6 {
-        0.0
-    } else {
-        bearing(tx, p) / TAU * n_rad as f64
-    };
-    Some((fj, fk))
+    p1: f64,
+    sin_p1: f64,
+    cos_p1: f64,
+    /// Par colonne : (sin²(Δλ/2), sin Δλ, cos Δλ)
+    cols: Vec<(f64, f64, f64)>,
 }
 
+impl<'a> PolarMap<'a> {
+    fn new(spec: &CoverageSpec, g: &'a GridGeom, n_steps: usize) -> Self {
+        let p1 = spec.tx.lat.to_radians();
+        let (sin_p1, cos_p1) = p1.sin_cos();
+        let cols = (0..g.width)
+            .map(|c| {
+                let lon = g.west + (c as f64 + 0.5) * g.dlon;
+                let dl = (lon - spec.tx.lon).to_radians();
+                ((dl / 2.0).sin().powi(2), dl.sin(), dl.cos())
+            })
+            .collect();
+        Self {
+            g,
+            radius_m: spec.radius_m,
+            n_steps,
+            p1,
+            sin_p1,
+            cos_p1,
+            cols,
+        }
+    }
+
+    /// Pour chaque pixel de la ligne `r` : position fractionnaire (indice de radiale, indice
+    /// de pas), ou `None` au-delà du rayon.
+    fn row(&self, r: usize) -> impl Iterator<Item = Option<(f64, f64)>> + '_ {
+        let g = self.g;
+        let p2 = (g.north - (r as f64 + 0.5) * g.dlat).to_radians();
+        let (sin_p2, cos_p2) = p2.sin_cos();
+        let hav_lat = ((p2 - self.p1) / 2.0).sin().powi(2);
+        self.cols.iter().map(move |&(hav_lon, sin_dl, cos_dl)| {
+            let h = hav_lat + self.cos_p1 * cos_p2 * hav_lon;
+            let d = 2.0 * EARTH_R * h.sqrt().min(1.0).asin();
+            if d > self.radius_m {
+                return None;
+            }
+            let fk = (d / g.step_m).min(self.n_steps as f64);
+            let fj = if d < 1e-6 {
+                0.0
+            } else {
+                let y = sin_dl * cos_p2;
+                let x = self.cos_p1 * sin_p2 - self.sin_p1 * cos_p2 * cos_dl;
+                y.atan2(x).rem_euclid(TAU) / TAU * g.n_radials as f64
+            };
+            Some((fj, fk))
+        })
+    }
+}
+
+/// Pixel hors du rayon, dans la table [`Plan::keys`].
 const OUTSIDE: u32 = u32::MAX;
+
+/// atan2 dans [0, 2π], à 1e-6 rad près et sans branche (vectorisable) ; NaN en (0, 0).
+#[inline(always)]
+fn atan2_approx(y: f64, x: f64) -> f64 {
+    let (ax, ay) = (x.abs(), y.abs());
+    let steep = ay > ax;
+    let t = if steep { ax / ay } else { ay / ax };
+    let z = t * t;
+    let p = 0.0028662257 * z - 0.0161657367;
+    let p = p * z + 0.0429096138;
+    let p = p * z - 0.0752896400;
+    let p = p * z + 0.1065626393;
+    let p = p * z - 0.1420889944;
+    let p = p * z + 0.1999355085;
+    let p = p * z - 0.3333314528;
+    let r = t + t * z * p;
+    let r = if steep { TAU / 4.0 - r } else { r };
+    let r = if x < 0.0 { TAU / 2.0 - r } else { r };
+    if y < 0.0 {
+        TAU - r
+    } else {
+        r
+    }
+}
+
+/// Point polaire `j·nk + k` le plus proche de chaque pixel de la ligne `r`, comme avec
+/// [`PolarMap::row`] mais par formules approchées et vectorisées (mode rapide).
+fn row_keys_approx(m: &PolarMap, r: usize, nk: usize, row: &mut [u32]) {
+    let g = m.g;
+    let p2 = (g.north - (r as f64 + 0.5) * g.dlat).to_radians();
+    let (sin_p2, cos_p2) = p2.sin_cos();
+    let hav_lat = ((p2 - m.p1) / 2.0).sin().powi(2);
+    let (cc, cs, sc) = (m.cos_p1 * cos_p2, m.cos_p1 * sin_p2, m.sin_p1 * cos_p2);
+    let per_rad = g.n_radials as f64 / TAU;
+    let (n_rad, nk) = (g.n_radials as i32, nk as u32);
+    let k_max = m.n_steps as f64;
+    for (key, &(hav_lon, sin_dl, cos_dl)) in row.iter_mut().zip(&m.cols) {
+        let h = hav_lat + cc * hav_lon;
+        // asin(√h) développé en série : h < 0,01 jusqu'à 1000 km
+        let d = 2.0 * EARTH_R * h.sqrt() * (1.0 + h * (1.0 / 6.0 + h * 0.075));
+        let fj = atan2_approx(sin_dl * cos_p2, cs - sc * cos_dl) * per_rad;
+        // Conversions : NaN → 0 (pixel de l'émetteur).
+        let j = (fj + 0.5) as i32;
+        let j = if j >= n_rad { j - n_rad } else { j };
+        let k = (d / g.step_m + 0.5).clamp(2.0, k_max) as i32;
+        let v = (j as u32).wrapping_mul(nk).wrapping_add(k as u32);
+        *key = if d > m.radius_m { OUTSIDE } else { v };
+    }
+}
+
+/// Profil d'une radiale : positions approchées en mode rapide (`fast` ≥ 2).
+fn profile(tiles: &TileSet, spec: &CoverageSpec, brg: f64, trig: &[(f64, f64)]) -> Vec<f64> {
+    if spec.fast > 1 {
+        radial_profile_approx(tiles, spec.tx, brg, trig)
+    } else {
+        radial_profile_with(tiles, spec.tx, brg, trig)
+    }
+}
 
 /// Phase 1 : géométrie et, en mode `Nearest`, point polaire (j·nk + k) de chaque pixel et
 /// masque des points réellement utilisés.
@@ -289,23 +468,22 @@ pub fn plan(spec: &CoverageSpec) -> Plan {
     let nk = n_steps + 1;
     let (mut keys, mut needed) = (Vec::new(), Vec::new());
     if spec.interp == Interp::Nearest {
-        let (w, h) = (g.width, g.height);
-        let (step, n_rad) = (g.step_m, g.n_radials);
+        let (w, h, n_rad) = (g.width, g.height, g.n_radials);
         assert!(n_rad * nk < OUTSIDE as usize);
-        keys = vec![OUTSIDE; w * h];
+        let polar_map = PolarMap::new(spec, &g, n_steps);
+        keys = vec![0u32; w * h];
         for (r, row) in keys.chunks_mut(w).enumerate() {
-            let lat = g.north - (r as f64 + 0.5) * g.dlat;
-            for (c, key) in row.iter_mut().enumerate() {
-                let p = LatLon {
-                    lat,
-                    lon: g.west + (c as f64 + 0.5) * g.dlon,
-                };
-                if let Some((fj, fk)) = polar_pos(spec.tx, p, spec.radius_m, step, n_steps, n_rad) {
+            if spec.fast > 1 {
+                row_keys_approx(&polar_map, r, nk, row);
+                continue;
+            }
+            for (key, pos) in row.iter_mut().zip(polar_map.row(r)) {
+                *key = pos.map_or(OUTSIDE, |(fj, fk)| {
                     let j = (fj.round() as usize) % n_rad;
                     // Les deux premiers pas (< 2 pas de l'émetteur) reprennent la valeur du pas 2.
                     let k = (fk.round() as usize).clamp(2, n_steps);
-                    *key = (j * nk + k) as u32;
-                }
+                    (j * nk + k) as u32
+                });
             }
         }
         needed = vec![0u8; n_rad * nk];
@@ -341,13 +519,16 @@ pub fn radials(
     let j1 = j1.min(n_rad);
     let mut out = vec![f32::NAN; j1.saturating_sub(j0) * nk];
     let (mut calls, mut errors) = (0u64, 0u64);
+    let trig = step_trig(step, n_steps);
+    let shared = SharedDeltaH::new(tiles, spec, geom, &trig, (j0, j1));
     for j in j0..j1 {
         let row = &mut out[(j - j0) * nk..(j - j0 + 1) * nk];
         let brg = TAU * j as f64 / n_rad as f64;
         if needed.is_empty() {
             // Bilinear : ITM à chaque pas de la radiale.
-            let elev = radial_profile(tiles, spec.tx, brg, step, n_steps);
-            let (c, e) = RadialItm::new(spec, &elev, step).losses(
+            let elev = profile(tiles, spec, brg, &trig);
+            let around = shared.as_ref().map(|s| (s, j));
+            let (c, e) = RadialItm::new(spec, &elev, step, around).losses(
                 2..=n_steps,
                 spec.antenna.as_ref(),
                 brg,
@@ -364,8 +545,11 @@ pub fn radials(
             let Some(k_max) = need.iter().rposition(|&b| b != 0) else {
                 continue;
             };
-            let elev = radial_profile(tiles, spec.tx, brg, step, k_max);
-            let (c, e) = RadialItm::new(spec, &elev, step).losses(
+            // Les ancres partagées valent pour la radiale entière.
+            let end = if shared.is_some() { n_steps } else { k_max };
+            let elev = profile(tiles, spec, brg, &trig[..=end]);
+            let around = shared.as_ref().map(|s| (s, j));
+            let (c, e) = RadialItm::new(spec, &elev, step, around).losses(
                 (2..=k_max).filter(|&k| need[k] != 0),
                 spec.antenna.as_ref(),
                 brg,
@@ -386,23 +570,16 @@ pub fn assemble(spec: &CoverageSpec, plan: &Plan, polar: &[f32]) -> Grid {
     match spec.interp {
         Interp::Nearest => {
             for (cell, &key) in data.iter_mut().zip(plan.keys.iter()) {
-                if key != OUTSIDE {
-                    *cell = polar[key as usize];
-                }
+                *cell = polar.get(key as usize).copied().unwrap_or(f32::NAN);
             }
         }
         Interp::Bilinear => {
-            let (step, n_rad, n_steps) = (g.step_m, g.n_radials, plan.n_steps);
+            let (n_rad, n_steps) = (g.n_radials, plan.n_steps);
+            let polar_map = PolarMap::new(spec, g, n_steps);
             let at = |j: usize, k: usize| polar[j * nk + k];
             for (r, row) in data.chunks_mut(w).enumerate() {
-                let lat = g.north - (r as f64 + 0.5) * g.dlat;
-                for (c, cell) in row.iter_mut().enumerate() {
-                    let p = LatLon {
-                        lat,
-                        lon: g.west + (c as f64 + 0.5) * g.dlon,
-                    };
-                    let Some((fj, fk)) = polar_pos(spec.tx, p, spec.radius_m, step, n_steps, n_rad)
-                    else {
+                for (cell, pos) in row.iter_mut().zip(polar_map.row(r)) {
+                    let Some((fj, fk)) = pos else {
                         continue;
                     };
                     let k0 = (fk.floor() as usize).min(n_steps);
@@ -496,6 +673,20 @@ pub fn pixel_center(g: &Grid, r: usize, c: usize) -> LatLon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geo::radial_profile;
+
+    #[test]
+    fn atan2_approx_matches() {
+        for i in 0..100_000 {
+            let a = TAU * i as f64 / 100_000.0;
+            let e = atan2_approx(a.sin(), a.cos()) - a;
+            // 2π au lieu de 0 : même radiale.
+            let e = e.abs().min((e.abs() - TAU).abs());
+            assert!(e < 1e-6, "{a} : {e}");
+        }
+        // Pixel de l'émetteur : NaN, lu comme la radiale 0.
+        assert_eq!(atan2_approx(0.0, 0.0) as i32, 0);
+    }
 
     #[test]
     fn grid_aligned_on_glo90_pixels() {
@@ -561,7 +752,9 @@ mod tests {
         for (interp, fast) in [
             (Interp::Nearest, 0),
             (Interp::Bilinear, 0),
-            (Interp::Nearest, 50),
+            (Interp::Nearest, 5),
+            (Interp::Nearest, 20),
+            (Interp::Bilinear, 50),
         ] {
             let spec = CoverageSpec {
                 tx: LatLon {
