@@ -6,7 +6,7 @@ Radio propagation with **ITM (Longley-Rice) v1.3** on the **Copernicus GLO-90** 
 entirely in the browser (WebAssembly) with no server: a static site hosted on GitHub Pages.
 
 WasmITM is the browser port of [RustITM](https://github.com/loorisr/RustITM) (from commit
-`e754922`):
+`e4995c0`):
 - the ITM model (`crates/itm`) is the same, with English messages and one more output (`gamma_e`);
 - the computation part of the RustITM server (DEM, profiles, coverage, fast mode) is adapted in `crates/itm-wasm`;
 - the web UI is the same, translated into English.
@@ -60,8 +60,8 @@ Benchmark case: a 100 km coverage around 46.0° N 6.0° E. Settings and grid:
 - native grid of 3109 × 2161 px, which takes 4.49 M ITM calls;
 - the same OpenTopography tiles on both sides.
 
-**Accuracy against the `itm-server` (RustITM `e754922`) output:**
-- **Coverage:** of the 5.3 M pixels in the disc, 15 differ in exact mode (by at most 1.5·10⁻⁵ dB, the last bit of an `f32`), 944 with `fast: 1` (3·10⁻⁵ dB) and 51 700 with `fast: 20` (8·10⁻⁵ dB).
+**Accuracy against the `itm-server` (RustITM `e4995c0`) output:**
+- **Coverage:** of the 5.3 M pixels in the disc, 15 differ in exact mode (by at most 1.5·10⁻⁵ dB, the last bit of an `f32`), 993 with `fast: 1` (3·10⁻⁵ dB) and 211 000 with `fast: 20` (8·10⁻⁵ dB).
 - **Point-to-point:** values differ at about 10⁻¹³ relative.
 - **Cause:** the trigonometric functions of the WebAssembly runtime do not always round the last bit exactly like the native system library.
 
@@ -69,15 +69,17 @@ Benchmark case: a 100 km coverage around 46.0° N 6.0° E. Settings and grid:
 
 | Run | Exact | `fast: 1` | `fast: 20` |
 |---|---:|---:|---:|
-| RustITM native, 1 thread | 17.9 s | 10.2 s | 0.81 s |
-| WasmITM, 1 worker (Node) | 25.1 s | 13.4 s | 1.16 s |
-| RustITM native, 4 threads | 4.6 s | 2.8 s | 0.20 s |
-| WasmITM in Chromium, 4 workers | 6.3 s | 3.2 s | 0.42 s |
+| RustITM native, 1 thread | 22.3 s | 4.9 s | 0.81 s |
+| WasmITM, 1 worker (Node) | 29.9 s | 6.9 s | 1.15 s |
+| RustITM native, 4 threads | 6.0 s | 1.6 s | 0.26 s |
+| WasmITM in Chromium, 4 workers | 7.5 s | 2.4 s | 0.49 s |
 
-The previous version (RustITM `4f73838`), on the same machine, with its default `fast: 50`: 4.05 s with one worker and 1.28 s in Chromium with 4 workers, so the fast mode is now 3.5× and 3× faster. It is also closer to the exact map: 99.96 % of pixels within 3 dB instead of 99.88 %. Exact mode took 28.0 s and 6.9 s, and gives the same map to the bit.
+What the last two updates brought, in Chromium with 4 workers:
+- **RustITM `e754922`:** the default fast mode went from 1.28 s (`fast: 50`) to 0.42 s (`fast: 20`), with 99.96 % of pixels within 3 dB of the exact map instead of 99.88 %.
+- **RustITM `e4995c0`** (Δh vectorised): `fast: 1` went from 4.2 s to 2.4 s. `fast: 20` hardly changes, and the maps are the same.
 
 Reading these numbers:
-- **Best of 2 to 6 runs**, except the exact and `fast: 1` runs of the Node row and the exact run of the previous version (one run). Timings on this shared machine vary by 10 to 30 %.
+- **Best of 2 to 6 runs** (one run for the exact mode in Node). Timings on this shared machine vary by 10 to 30 % from one session to the next: only compare numbers from the same table or the same line.
 - **Native rows.** They are the computation time reported by the server (`elapsed_ms`), without the HTTP transfer of the grid.
 - **Browser rows.** They are the same `elapsed_ms`, with the tiles already loaded; the page receives the grid about 0.15 s later.
 - **Serial steps.** The plan and the assembly run on one worker (about 0.13 s together in fast mode), so they weigh more as the number of workers grows.

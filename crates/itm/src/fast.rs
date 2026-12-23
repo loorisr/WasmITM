@@ -16,11 +16,12 @@
 //!   (O(1) au lieu de O(n)).
 //!
 //! Le reste (Longley-Rice, variabilité) est le calcul de référence avec [`FastRadial::loss`], et
-//! sa version vectorisée en `f32` (`batch.rs`) avec [`FastRadial::losses`]. Pour `N` ≥ 2,
-//! `losses` approche aussi l'analyse du relief (`walk.rs`).
+//! sa version vectorisée en `f32` (`batch.rs`, et `delta_h.rs` pour Δh) avec
+//! [`FastRadial::losses`]. Pour `N` ≥ 2, `losses` approche aussi l'analyse du relief (`walk.rs`).
 
 use crate::batch::{self, Batch, Kind, BATCH};
 use crate::core::{compute_delta_h_hinted, fdim, quick_pfl_finish, DeltaHHint, QuickPflOut};
+use crate::delta_h::{self, DeltaH};
 use crate::walk::{Relief, Walker};
 use crate::Warnings;
 use crate::{
@@ -59,8 +60,11 @@ pub struct FastRadial<'a> {
     tangent: [usize; 2],
     added: usize,
     rebuilds: u64,
-    hint: DeltaHHint,
-    anchor_hint: DeltaHHint,
+    delta_h: DeltaH,
+    hint: delta_h::Hint,
+    anchor_hint: delta_h::Hint,
+    /// Pour Δh en `f64` ([`Self::loss`])
+    ref_hint: DeltaHHint,
     /// Δh aux ancres (indice m → ancre m·stride), NaN = pas encore calculé
     anchors: Vec<f64>,
     /// Horizon de l'émetteur à la dernière ancre : (angle, distance, points déjà vus)
@@ -112,8 +116,10 @@ impl<'a> FastRadial<'a> {
             tangent: [0; 2],
             added: 1,
             rebuilds: 0,
-            hint: DeltaHHint::default(),
-            anchor_hint: DeltaHHint::default(),
+            delta_h: DeltaH::new(n),
+            hint: delta_h::Hint::default(),
+            anchor_hint: delta_h::Hint::default(),
+            ref_hint: DeltaHHint::default(),
             anchors: vec![f64::NAN; (n - 1) / stride + 2],
             anchor_hzn: NO_HORIZON,
         })
@@ -313,7 +319,9 @@ impl<'a> FastRadial<'a> {
         }
         let d_start = (15.0 * h[0]).min(0.1 * d_tx);
         let d_end = d - (15.0 * h[1]).min(0.1 * d);
-        let v = compute_delta_h_hinted(z, self.xi, d_start, d_end, Some(&mut self.anchor_hint));
+        let v = self
+            .delta_h
+            .compute(z, self.xi, (d_start, d_end), &mut self.anchor_hint);
         self.z[m] = raised;
         if let Some(s) = self.anchors.get_mut(slot) {
             *s = v;
@@ -323,7 +331,7 @@ impl<'a> FastRadial<'a> {
 
     /// Affaiblissement ITM du sous-profil `[0..=k]` (récepteur au point k, k ≥ 1).
     pub fn loss(&mut self, k: usize) -> Result<P2pResult, ItmError> {
-        let (qp, gamma_e, n_s) = self.profile(k)?;
+        let (qp, gamma_e, n_s) = self.profile::<true>(k)?;
         finish(&self.consts, self.w0, gamma_e, n_s, &qp, self.xi)
     }
 
@@ -366,7 +374,7 @@ impl<'a> FastRadial<'a> {
                 q.batch.push_terrain(&t);
                 q
             } else {
-                let Ok((qp, gamma_e, n_s)) = self.profile(k) else {
+                let Ok((qp, gamma_e, n_s)) = self.profile::<false>(k) else {
                     continue;
                 };
                 ready.at[ready.batch.len()] = (k, qp.terrain_theta_hzn[0]);
@@ -390,15 +398,19 @@ impl<'a> FastRadial<'a> {
         (a, b, va, (vb - va) / (b - a) as f64)
     }
 
-    /// Analyse du sous-profil `[0..=k]` : (paramètres du profil, γe, Ns).
-    fn profile(&mut self, k: usize) -> Result<(QuickPflOut, f64, f64), ItmError> {
+    /// Analyse du sous-profil `[0..=k]` : (paramètres du profil, γe, Ns). `REFERENCE` : Δh en
+    /// `f64`, là où il n'est pas interpolé, au lieu de sa version vectorisée.
+    fn profile<const REFERENCE: bool>(
+        &mut self,
+        k: usize,
+    ) -> Result<(QuickPflOut, f64, f64), ItmError> {
         if k == 0 || k >= self.z.len() {
             return Err(ItmError::PathDistance);
         }
         // Avant d'ôter le sursol du point k, qui est intérieur au trajet de l'ancre suivante.
         let anchored = self.anchored_delta_h(k);
         let raised = std::mem::replace(&mut self.z[k], self.ground[k]);
-        let r = self.profile_at(k, anchored);
+        let r = self.profile_at::<REFERENCE>(k, anchored);
         self.z[k] = raised;
         Ok(r)
     }
@@ -419,7 +431,11 @@ impl<'a> FastRadial<'a> {
         Some(va + (vb - va) * (np - a) as f64 / (b - a) as f64)
     }
 
-    fn profile_at(&mut self, np: usize, anchored: Option<f64>) -> (QuickPflOut, f64, f64) {
+    fn profile_at<const REFERENCE: bool>(
+        &mut self,
+        np: usize,
+        anchored: Option<f64>,
+    ) -> (QuickPflOut, f64, f64) {
         let p = self.p;
         let xi = self.xi;
         let h = [p.h_tx_m, p.h_rx_m];
@@ -432,9 +448,13 @@ impl<'a> FastRadial<'a> {
 
         let delta_h = match anchored {
             Some(v) => v,
-            None => {
-                compute_delta_h_hinted(&self.z[..=np], xi, d_start, d_end, Some(&mut self.hint))
+            None if REFERENCE => {
+                let hint = Some(&mut self.ref_hint);
+                compute_delta_h_hinted(&self.z[..=np], xi, d_start, d_end, hint)
             }
+            None => self
+                .delta_h
+                .compute(&self.z[..=np], xi, (d_start, d_end), &mut self.hint),
         };
 
         let qp: QuickPflOut = quick_pfl_finish(

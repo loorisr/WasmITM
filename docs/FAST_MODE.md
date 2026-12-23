@@ -20,6 +20,11 @@ reusing the same terrain profile. It is the browser equivalent of Signal-Server'
   most 8) computes its anchors, the others interpolate them in azimuth. A block of
   radials computes the anchors it needs, so the map does not depend on the number
   of workers.
+- **Vectorised Δh** (`crates/itm/src/delta_h.rs`, all fast modes): the resampled
+  profile, its linear fit and its 10 % and 90 % quantiles are computed in `f32`.
+  Each quantile is searched for in a narrow band around the previous one. Less than
+  2 cm off the `f64` reference. The two functions that RustITM writes with SSE
+  instructions also have a WebAssembly SIMD version here (same result to the bit).
 - **Prefix sums** for the mean path height and the linear regressions, in O(1)
   instead of O(n).
 - **Longley-Rice and variability in batches** (`crates/itm/src/batch.rs`): the same
